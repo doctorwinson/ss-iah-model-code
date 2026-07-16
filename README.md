@@ -2,7 +2,19 @@
 
 This repository contains the SQL and R scripts used for the manuscript:
 
-**Prediction of ICU-acquired hypernatremia in adults with septic shock using the last serum sodium value on ICU day 1: model development, temporal evaluation, and cross-database validation**
+**Prediction of ICU-acquired hypernatremia in adults with septic shock using the last serum sodium value during the first 24 hours of ICU admission: model development, temporal evaluation, and cross-database validation**
+
+Fixed manuscript release: <https://github.com/doctorwinson/ss-iah-model-code/releases/tag/v2026-07-16-plos-v11>
+
+The final locked model is a one-variable logistic regression model using the last laboratory serum sodium value measured during the first 24 hours after ICU admission. Candidate models were fitted in the MIMIC-IV training cohort and selected in the MIMIC-IV temporal model-selection cohort. After model selection, the last-sodium model was refitted in the combined training and temporal model-selection cohorts. The MIMIC-IV out-of-time cohort and eICU-CRD were not used for model selection, coefficient estimation, threshold selection, or model updating.
+
+Centered model formula:
+
+```text
+logit(p) = -2.9678 + 0.5342 * (sodium_last_24h - 140)
+```
+
+where `sodium_last_24h` is measured in mmol/L and denotes the last laboratory serum sodium value within the first 24 hours after ICU admission.
 
 ## Repository contents
 
@@ -121,9 +133,22 @@ a QC report in its selected output directory.
 
 The script does not write patient-level prediction files by default.
 
+Main output mapping:
+
+- `04_submission_tables/table1_baseline_characteristics.csv` -> manuscript Table 1.
+- `04_submission_tables/table2_final_model_performance.csv` -> manuscript Table 2.
+- `05_submission_figures/TIFF/figure1_cohort_flowchart.tiff` -> manuscript Fig 1.
+- `05_submission_figures/TIFF/figure2_roc_validation.tiff` -> manuscript Fig 2.
+- `05_submission_figures/TIFF/figure3_calibration_validation.tiff` -> manuscript Fig 3.
+- `05_submission_figures/TIFF/figure4_dca_validation.tiff` -> manuscript Fig 4.
+- `05_submission_figures/TIFF/figure5_predicted_risk_curve.tiff` -> manuscript Fig 5.
+- `06_supplementary_materials/*.csv` -> S1 Table workbook source sheets.
+
+The reproducibility script includes 500-sample bootstrap confidence intervals for AUPRC and Brier score, 500-sample eICU hospital-cluster bootstrap intervals, strict 72-hour sodium-monitoring sensitivity analyses, 6-hour minimum prediction-interval analyses, restricted cubic spline linearity checks, eICU one-encounter-per-patient sensitivity analysis, and eICU recalibration sensitivity analyses.
+
 ## Software
 
-The analyses were performed in PostgreSQL and R. Required R packages include:
+The analyses were performed in PostgreSQL and R. The recorded R environment is provided in `sessionInfo.txt`. Required R packages include:
 
 - `readr`
 - `dplyr`
@@ -135,4 +160,4 @@ The analyses were performed in PostgreSQL and R. Required R packages include:
 
 ## Data sharing statement
 
-The SQL and R scripts used for cohort construction, feature extraction, candidate-model comparison, last-sodium model fitting, temporal and external validation, sensitivity analyses, tables, and figures are publicly available in this repository. Because MIMIC-IV and eICU-CRD are controlled-access databases, patient-level derived datasets cannot be shared publicly. Credentialed users may reproduce the analysis after completing the required data use agreements.
+The SQL and R scripts used for cohort construction, feature extraction, candidate-model comparison, last-sodium model fitting, temporal and external validation, sensitivity analyses, tables, and figures are publicly available in this repository. A fixed release corresponding to the submitted manuscript is available at <https://github.com/doctorwinson/ss-iah-model-code/releases/tag/v2026-07-16-plos-v11>. Because MIMIC-IV and eICU-CRD are controlled-access databases, patient-level derived datasets cannot be shared publicly. Credentialed users may reproduce the analysis after completing the required data use agreements.

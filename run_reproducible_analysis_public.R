@@ -1268,6 +1268,86 @@ if (!is.null(mimic_monitor) && !is.null(eicu_monitor)) {
     )
   }))
   write_csv(recalibration_table, file.path(supp_dir, "supp_table12_eicu_recalibration_sensitivity.csv"))
+
+  recalibration_curve_df <- bind_rows(lapply(names(recalibration_sets), function(set_name) {
+    df <- recalibration_sets[[set_name]]
+    if (nrow(df) == 0) {
+      return(NULL)
+    }
+    direct_prob <- df$predicted_probability
+    intercept_prob <- recalibrate_probabilities(df$observed, direct_prob, mode = "intercept")
+    slope_prob <- recalibrate_probabilities(df$observed, direct_prob, mode = "slope_intercept")
+    bind_rows(
+      make_calibration_bins(df$observed, direct_prob, n_bins = 10) %>%
+        mutate(model = "Original model"),
+      make_calibration_bins(df$observed, intercept_prob, n_bins = 10) %>%
+        mutate(model = "Intercept-only recalibration"),
+      make_calibration_bins(df$observed, slope_prob, n_bins = 10) %>%
+        mutate(model = "Intercept-and-slope recalibration")
+    ) %>%
+      mutate(
+        analysis_set = recode(
+          set_name,
+          `eICU full external validation` = "Full eICU cohort",
+          `eICU strict monitoring subset` = "Strict 72-hour monitoring subset"
+        )
+      )
+  })) %>%
+    mutate(
+      model = factor(model, levels = c(
+        "Original model",
+        "Intercept-only recalibration",
+        "Intercept-and-slope recalibration"
+      )),
+      analysis_set = factor(analysis_set, levels = c(
+        "Full eICU cohort",
+        "Strict 72-hour monitoring subset"
+      ))
+    )
+
+  s1_recalibration_plot <- ggplot(
+    recalibration_curve_df,
+    aes(mean_predicted, mean_observed, color = model)
+  ) +
+    geom_line(linewidth = 0.55) +
+    geom_point(size = 1.5) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey55", linewidth = 0.35) +
+    facet_wrap(~analysis_set, nrow = 1) +
+    coord_equal(xlim = c(0, 0.5), ylim = c(0, 0.5), expand = FALSE) +
+    scale_color_manual(values = c(
+      "Original model" = "#CC6677",
+      "Intercept-only recalibration" = "#228833",
+      "Intercept-and-slope recalibration" = "#4477AA"
+    )) +
+    labs(
+      x = "Mean predicted risk",
+      y = "Observed event rate",
+      color = NULL
+    ) +
+    theme_submission_figure(base_size = 8) +
+    theme(
+      legend.position = "bottom",
+      panel.spacing.x = grid::unit(18, "pt")
+    )
+
+  print(s1_recalibration_plot)
+  ggsave(
+    file.path(supp_dir, "S1_Fig_eicu_recalibration.png"),
+    s1_recalibration_plot,
+    width = 8.0,
+    height = 3.4,
+    dpi = 300,
+    bg = "white"
+  )
+  ggsave(
+    file.path(supp_dir, "S1_Fig_eicu_recalibration.tif"),
+    s1_recalibration_plot,
+    width = 8.0,
+    height = 3.4,
+    dpi = 600,
+    bg = "white",
+    compression = "lzw"
+  )
 }
 
 capture.output(sessionInfo(), file = file.path(archive_root, "sessionInfo.txt"))
