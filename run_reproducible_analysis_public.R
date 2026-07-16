@@ -1,11 +1,12 @@
-# Reproducible analysis script for the sodium-dynamics model manuscript
+# Reproducible analysis script for the first-day sodium model manuscript
 #
 # This script is written for public code sharing. It contains no patient-level
 # data and does not require editing if the required database exports are placed
 # in the private data folder described below.
 #
 # Local data folder:
-#   ../../03_private_data_not_for_upload
+#   03_private_data_not_for_upload
+#   ../../03_private_data_not_for_upload when run from the original submission archive
 #
 # Required private files:
 #   mimiciv_analysis_dataset_primary.csv
@@ -18,10 +19,12 @@
 #   eicu_followup_sodium_monitoring_derived.csv
 #
 # Outputs:
-#   ../../04_submission_tables
-#   ../../05_submission_figures/PNG
-#   ../../05_submission_figures/TIFF
-#   ../../06_supplementary_materials
+#   04_submission_tables
+#   05_submission_figures/PNG
+#   05_submission_figures/TIFF
+#   05_submission_figures/SVG
+#   05_submission_figures/PDF
+#   06_supplementary_materials
 
 suppressPackageStartupMessages({
   library(readr)
@@ -30,9 +33,10 @@ suppressPackageStartupMessages({
   library(ggplot2)
   library(pROC)
   library(glmnet)
+  library(splines)
 })
 
-required_packages <- c("readr", "dplyr", "tidyr", "ggplot2", "pROC", "glmnet")
+required_packages <- c("readr", "dplyr", "tidyr", "ggplot2", "pROC", "glmnet", "svglite", "ragg", "scales")
 missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_packages) > 0) {
   stop(
@@ -54,13 +58,27 @@ get_script_path <- function() {
   if (length(hit) > 0) {
     return(normalizePath(sub(file_arg, "", hit[1]), winslash = "/", mustWork = TRUE))
   }
+  standalone_path <- file.path(getwd(), "run_reproducible_analysis_public.R")
+  if (file.exists(standalone_path)) {
+    return(normalizePath(standalone_path, winslash = "/", mustWork = TRUE))
+  }
   normalizePath(file.path(getwd(), "02_public_code", "R", "run_reproducible_analysis_public.R"),
                 winslash = "/", mustWork = FALSE)
 }
 
 script_path <- get_script_path()
 script_dir <- dirname(script_path)
-archive_root <- normalizePath(file.path(script_dir, "..", ".."), winslash = "/", mustWork = FALSE)
+candidate_archive_root <- normalizePath(file.path(script_dir, "..", ".."), winslash = "/", mustWork = FALSE)
+standalone_root <- normalizePath(script_dir, winslash = "/", mustWork = FALSE)
+
+archive_root <- if (
+  dir.exists(file.path(candidate_archive_root, "03_private_data_not_for_upload")) ||
+    dir.exists(file.path(candidate_archive_root, "04_submission_tables"))
+) {
+  candidate_archive_root
+} else {
+  standalone_root
+}
 
 data_dir <- Sys.getenv(
   "SSIAH_DATA_DIR",
@@ -69,12 +87,23 @@ data_dir <- Sys.getenv(
 table_dir <- file.path(archive_root, "04_submission_tables")
 png_dir <- file.path(archive_root, "05_submission_figures", "PNG")
 tiff_dir <- file.path(archive_root, "05_submission_figures", "TIFF")
+svg_dir <- file.path(archive_root, "05_submission_figures", "SVG")
+pdf_dir <- file.path(archive_root, "05_submission_figures", "PDF")
 supp_dir <- file.path(archive_root, "06_supplementary_materials")
 
 dir.create(table_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(png_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(tiff_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(svg_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(pdf_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(supp_dir, recursive = TRUE, showWarnings = FALSE)
+
+invisible(unlink(file.path(table_dir, "*.csv")))
+invisible(unlink(file.path(png_dir, "*.png")))
+invisible(unlink(file.path(tiff_dir, "*.tiff")))
+invisible(unlink(file.path(svg_dir, "*.svg")))
+invisible(unlink(file.path(pdf_dir, "*.pdf")))
+invisible(unlink(file.path(supp_dir, "*.csv")))
 
 message("Archive root: ", archive_root)
 message("Private data folder: ", normalizePath(data_dir, winslash = "/", mustWork = FALSE))
@@ -92,10 +121,57 @@ read_private_csv <- function(filename, required = TRUE, fallback_dirs = characte
   readr::read_csv(path, show_col_types = FALSE)
 }
 
-save_plot <- function(plot, filename, width, height) {
+cohort_palette <- c(
+  "MIMIC temporal model-selection" = "#4477AA",
+  "MIMIC out-of-time validation" = "#EE7733",
+  "eICU external validation" = "#228833"
+)
+
+strategy_palette <- c(
+  "Model" = "#CC6677",
+  "Treat all" = "#555555",
+  "Treat none" = "#999999"
+)
+
+analysis_bootstrap_n <- 500
+eicu_cluster_bootstrap_n <- 500
+
+theme_submission_figure <- function(base_size = 8) {
+  theme_classic(base_size = base_size, base_family = "sans") +
+    theme(
+      axis.line = element_line(linewidth = 0.35, colour = "black"),
+      axis.ticks = element_line(linewidth = 0.35, colour = "black"),
+      axis.title = element_text(size = base_size),
+      axis.text = element_text(size = base_size - 0.5, colour = "black"),
+      legend.title = element_blank(),
+      legend.text = element_text(size = base_size - 0.7),
+      legend.key.width = grid::unit(10, "pt"),
+      legend.key.height = grid::unit(7, "pt"),
+      strip.background = element_blank(),
+      strip.text = element_text(size = base_size - 0.2, face = "bold"),
+      panel.grid = element_blank(),
+      plot.margin = margin(6, 6, 6, 6)
+    )
+}
+
+save_plot <- function(plot, filename, width, height, tiff_dpi = 600) {
   print(plot)
   ggsave(file.path(png_dir, paste0(filename, ".png")), plot, width = width, height = height, dpi = 300, bg = "white")
-  ggsave(file.path(tiff_dir, paste0(filename, ".tiff")), plot, width = width, height = height, dpi = 300, bg = "white", compression = "lzw")
+  svglite::svglite(file.path(svg_dir, paste0(filename, ".svg")), width = width, height = height, bg = "white")
+  print(plot)
+  grDevices::dev.off()
+  grDevices::cairo_pdf(file.path(pdf_dir, paste0(filename, ".pdf")), width = width, height = height, family = "sans", bg = "white")
+  print(plot)
+  grDevices::dev.off()
+  ggsave(
+    file.path(tiff_dir, paste0(filename, ".tiff")),
+    plot,
+    width = width,
+    height = height,
+    dpi = tiff_dpi,
+    bg = "white",
+    compression = "lzw"
+  )
 }
 
 show_table <- function(table_object, table_title) {
@@ -142,7 +218,7 @@ calc_calibration <- function(obs, prob) {
   )
 }
 
-bootstrap_ci <- function(obs, prob, fn, n_boot = 500, seed = 20260430) {
+bootstrap_ci <- function(obs, prob, fn, n_boot = analysis_bootstrap_n, seed = 20260430) {
   set.seed(seed)
   n <- length(obs)
   vals <- replicate(n_boot, {
@@ -151,6 +227,23 @@ bootstrap_ci <- function(obs, prob, fn, n_boot = 500, seed = 20260430) {
       NA_real_
     } else {
       fn(obs[idx], prob[idx])
+    }
+  })
+  quantile(vals, probs = c(0.025, 0.975), na.rm = TRUE, names = FALSE)
+}
+
+cluster_bootstrap_ci <- function(df, obs_col, prob_col, cluster_col, fn, n_boot = eicu_cluster_bootstrap_n, seed = 20260716) {
+  set.seed(seed)
+  clusters <- unique(df[[cluster_col]])
+  vals <- replicate(n_boot, {
+    sampled_clusters <- sample(clusters, length(clusters), replace = TRUE)
+    boot_df <- bind_rows(lapply(sampled_clusters, function(cluster_id) {
+      df[df[[cluster_col]] == cluster_id, , drop = FALSE]
+    }))
+    if (length(unique(boot_df[[obs_col]])) < 2) {
+      NA_real_
+    } else {
+      tryCatch(fn(boot_df[[obs_col]], boot_df[[prob_col]]), error = function(e) NA_real_)
     }
   })
   quantile(vals, probs = c(0.025, 0.975), na.rm = TRUE, names = FALSE)
@@ -249,8 +342,9 @@ impute_medians <- function(df, vars, medians) {
   out
 }
 
-format_median_iqr <- function(x) {
-  sprintf("%.2f [%.2f, %.2f]", median(x, na.rm = TRUE), quantile(x, 0.25, na.rm = TRUE), quantile(x, 0.75, na.rm = TRUE))
+format_median_iqr <- function(x, digits = 2) {
+  fmt <- paste0("%.", digits, "f [%.", digits, "f, %.", digits, "f]")
+  sprintf(fmt, median(x, na.rm = TRUE), quantile(x, 0.25, na.rm = TRUE), quantile(x, 0.75, na.rm = TRUE))
 }
 
 format_n_percent <- function(x) {
@@ -271,6 +365,9 @@ predictor_vars <- c(
 
 outcome_var <- "iah_24_72h_flag"
 sodium_vars <- c("sodium_first_24h", "sodium_max_24h", "sodium_delta_24h")
+sodium_last_var <- "sodium_last_24h"
+sodium_n_var <- "sodium_n_24h"
+timing_vars <- c("sodium_last_time_24h_hour", "first_iah_time_24_72h_hour", "prediction_to_iah_hours")
 
 mimic <- read_private_csv("mimiciv_analysis_dataset_primary.csv")
 eicu <- read_private_csv("eicu_analysis_dataset_external_validation.csv")
@@ -286,18 +383,46 @@ check_required_columns <- function(df, cols, name) {
   }
 }
 
-check_required_columns(mimic, c("source_db", "icu_stay_id", "time_split", outcome_var, predictor_vars, "full_followup_72h_flag"), "MIMIC dataset")
-check_required_columns(eicu, c("source_db", "icu_stay_id", outcome_var, predictor_vars, "full_followup_72h_flag"), "eICU dataset")
+check_required_columns(mimic, c("source_db", "person_id", "encounter_id", "icu_stay_id", "time_split", outcome_var, predictor_vars, sodium_last_var, sodium_n_var, timing_vars, "full_followup_72h_flag"), "MIMIC dataset")
+check_required_columns(eicu, c("source_db", "person_id", "encounter_id", "icu_stay_id", outcome_var, predictor_vars, sodium_last_var, sodium_n_var, timing_vars, "full_followup_72h_flag"), "eICU dataset")
 
 mimic <- mimic %>%
-  mutate(across(all_of(c(outcome_var, predictor_vars, "full_followup_72h_flag")), as.numeric),
+  mutate(across(all_of(c(outcome_var, predictor_vars, sodium_last_var, sodium_n_var, timing_vars, "full_followup_72h_flag")), as.numeric),
          time_split = as.character(time_split))
 eicu <- eicu %>%
-  mutate(across(all_of(c(outcome_var, predictor_vars, "full_followup_72h_flag")), as.numeric))
+  mutate(across(all_of(c(outcome_var, predictor_vars, sodium_last_var, sodium_n_var, timing_vars, "full_followup_72h_flag")), as.numeric))
+
+add_sodium_tracking <- function(df) {
+  out <- df
+  if ("sodium_last_24h" %in% names(out)) {
+    out$sodium_last_24h <- as.numeric(out$sodium_last_24h)
+    out$sodium_last_24h_source <- "source_sql"
+  } else {
+    out$sodium_last_24h <- ifelse(
+      is.na(out$sodium_delta_24h),
+      out$sodium_first_24h,
+      out$sodium_first_24h + out$sodium_delta_24h
+    )
+    out$sodium_last_24h_source <- "derived_from_first_plus_delta"
+  }
+  if ("sodium_n_24h" %in% names(out)) {
+    out$sodium_n_24h <- as.numeric(out$sodium_n_24h)
+    out$sodium_n_24h_source <- "source_sql"
+  } else {
+    out$sodium_n_24h <- ifelse(is.na(out$sodium_delta_24h), 1, 2)
+    out$sodium_n_24h_source <- "inferred_minimum_from_delta_availability"
+  }
+  out$sodium_delta_missing_24h <- as.integer(is.na(out$sodium_delta_24h))
+  out
+}
+
+mimic <- add_sodium_tracking(mimic)
+eicu <- add_sodium_tracking(eicu)
 
 train <- mimic %>% filter(time_split == "train")
 internal <- mimic %>% filter(time_split == "internal_temporal_val")
 oot <- mimic %>% filter(time_split == "out_of_time_val")
+development <- bind_rows(train, internal)
 
 zero_var <- predictor_vars[sapply(train[predictor_vars], function(x) length(unique(x[!is.na(x)])) <= 1)]
 model_vars <- setdiff(predictor_vars, zero_var)
@@ -305,16 +430,49 @@ non_sodium_vars <- setdiff(model_vars, sodium_vars)
 
 train_medians_all <- sapply(train[model_vars], median, na.rm = TRUE)
 train_medians_sodium <- sapply(train[sodium_vars], median, na.rm = TRUE)
+train_medians_last_sodium <- sapply(train[sodium_last_var], median, na.rm = TRUE)
+train_medians_max_sodium <- sapply(train["sodium_max_24h"], median, na.rm = TRUE)
+train_medians_first_last_sodium <- sapply(train[c("sodium_first_24h", sodium_last_var)], median, na.rm = TRUE)
 train_medians_non_sodium <- sapply(train[non_sodium_vars], median, na.rm = TRUE)
 
 train_all <- impute_medians(train, model_vars, train_medians_all)
 train_sodium <- impute_medians(train, sodium_vars, train_medians_sodium)
+train_last_sodium <- impute_medians(train, sodium_last_var, train_medians_last_sodium)
+train_max_sodium <- impute_medians(train, "sodium_max_24h", train_medians_max_sodium)
+train_first_last_sodium <- impute_medians(train, c("sodium_first_24h", sodium_last_var), train_medians_first_last_sodium)
 train_non_sodium <- impute_medians(train, non_sodium_vars, train_medians_non_sodium)
+
+development_medians_last_sodium <- sapply(development[sodium_last_var], median, na.rm = TRUE)
+development_last_sodium <- impute_medians(development, sodium_last_var, development_medians_last_sodium)
 
 set.seed(20260430)
 sodium_fit <- glm(
   iah_24_72h_flag ~ sodium_first_24h + sodium_max_24h + sodium_delta_24h,
   data = train_sodium,
+  family = binomial()
+)
+
+last_sodium_fit <- glm(
+  iah_24_72h_flag ~ sodium_last_24h,
+  data = train_last_sodium,
+  family = binomial()
+)
+
+locked_last_sodium_fit <- glm(
+  iah_24_72h_flag ~ sodium_last_24h,
+  data = development_last_sodium,
+  family = binomial()
+)
+
+max_sodium_fit <- glm(
+  iah_24_72h_flag ~ sodium_max_24h,
+  data = train_max_sodium,
+  family = binomial()
+)
+
+first_last_sodium_fit <- glm(
+  iah_24_72h_flag ~ sodium_first_24h + sodium_last_24h,
+  data = train_first_last_sodium,
   family = binomial()
 )
 
@@ -343,6 +501,26 @@ predict_sodium <- function(df) {
   as.numeric(predict(sodium_fit, newdata = df_i, type = "response"))
 }
 
+predict_last_sodium <- function(df) {
+  df_i <- impute_medians(df, sodium_last_var, train_medians_last_sodium)
+  as.numeric(predict(last_sodium_fit, newdata = df_i, type = "response"))
+}
+
+predict_locked_last_sodium <- function(df) {
+  df_i <- impute_medians(df, sodium_last_var, development_medians_last_sodium)
+  as.numeric(predict(locked_last_sodium_fit, newdata = df_i, type = "response"))
+}
+
+predict_max_sodium <- function(df) {
+  df_i <- impute_medians(df, "sodium_max_24h", train_medians_max_sodium)
+  as.numeric(predict(max_sodium_fit, newdata = df_i, type = "response"))
+}
+
+predict_first_last_sodium <- function(df) {
+  df_i <- impute_medians(df, c("sodium_first_24h", sodium_last_var), train_medians_first_last_sodium)
+  as.numeric(predict(first_last_sodium_fit, newdata = df_i, type = "response"))
+}
+
 predict_lasso <- function(df) {
   df_i <- impute_medians(df, model_vars, train_medians_all)
   as.numeric(predict(expanded_lasso_fit, newx = as.matrix(df_i[model_vars]), s = "lambda.1se", type = "response"))
@@ -354,7 +532,7 @@ predict_non_sodium <- function(df) {
 }
 
 cohorts <- list(
-  "MIMIC internal temporal validation" = internal,
+  "MIMIC temporal model-selection" = internal,
   "MIMIC out-of-time validation" = oot,
   "eICU external validation" = eicu
 )
@@ -363,13 +541,26 @@ prediction_frames <- bind_rows(lapply(names(cohorts), function(cohort_name) {
   df <- cohorts[[cohort_name]]
   tibble(
     cohort = cohort_name,
+    source_db = df$source_db,
+    icu_stay_id = df$icu_stay_id,
     observed = df[[outcome_var]],
-    sodium_only_logistic = predict_sodium(df),
-    final_lasso = predict_lasso(df),
+    hospital_id = if ("hospital_id" %in% names(df)) df$hospital_id else NA_real_,
+    primary_first_day_sodium = predict_sodium(df),
+    last_sodium_logistic = predict_last_sodium(df),
+    maximum_sodium_logistic = predict_max_sodium(df),
+    first_last_sodium_logistic = predict_first_last_sodium(df),
+    expanded_lasso = predict_lasso(df),
     non_sodium_lasso = predict_non_sodium(df)
   ) %>%
     pivot_longer(
-      cols = c(sodium_only_logistic, final_lasso, non_sodium_lasso),
+      cols = c(
+        primary_first_day_sodium,
+        last_sodium_logistic,
+        maximum_sodium_logistic,
+        first_last_sodium_logistic,
+        expanded_lasso,
+        non_sodium_lasso
+      ),
       names_to = "model",
       values_to = "predicted_probability"
     )
@@ -379,16 +570,61 @@ performance_table <- bind_rows(lapply(
   split(prediction_frames, list(prediction_frames$cohort, prediction_frames$model), drop = TRUE),
   function(df) summarise_predictions(df$observed, df$predicted_probability, unique(df$model), unique(df$cohort))
 ))
-write_csv(performance_table, file.path(supp_dir, "supp_table7_sodium_incremental_model_performance.csv"))
+
+model_labels <- c(
+  primary_first_day_sodium = "Three-variable first-day sodium model",
+  last_sodium_logistic = "Primary last sodium model",
+  maximum_sodium_logistic = "Maximum sodium alone",
+  first_last_sodium_logistic = "First + last sodium",
+  expanded_lasso = "Expanded lasso",
+  non_sodium_lasso = "Non-sodium lasso"
+)
+
+performance_table_public <- performance_table %>%
+  mutate(model_label = unname(model_labels[model])) %>%
+  select(model_label, everything())
+write_csv(performance_table_public, file.path(supp_dir, "supp_table7_sodium_incremental_model_performance.csv"))
+
+locked_eval_cohorts <- list(
+  "MIMIC out-of-time validation" = oot,
+  "eICU external validation" = eicu
+)
+
+primary_pred <- bind_rows(lapply(names(locked_eval_cohorts), function(cohort_name) {
+  df <- locked_eval_cohorts[[cohort_name]]
+  tibble(
+    cohort = cohort_name,
+    source_db = df$source_db,
+    person_id = as.character(df$person_id),
+    encounter_id = as.character(df$encounter_id),
+    icu_stay_id = df$icu_stay_id,
+    observed = df[[outcome_var]],
+    hospital_id = if ("hospital_id" %in% names(df)) df$hospital_id else NA_real_,
+    sodium_last_24h = df$sodium_last_24h,
+    sodium_last_time_24h_hour = df$sodium_last_time_24h_hour,
+    first_iah_time_24_72h_hour = df$first_iah_time_24_72h_hour,
+    prediction_to_iah_hours = df$prediction_to_iah_hours,
+    predicted_probability = predict_locked_last_sodium(df)
+  )
+}))
+
+locked_performance_table <- bind_rows(lapply(
+  split(primary_pred, primary_pred$cohort),
+  function(df) summarise_predictions(df$observed, df$predicted_probability, "locked_refitted_last_sodium", unique(df$cohort))
+))
 
 cohort_order <- c(
-  "MIMIC internal temporal validation",
+  "MIMIC temporal model-selection",
   "MIMIC out-of-time validation",
   "eICU external validation"
 )
+cohort_short_labels <- c(
+  "MIMIC temporal model-selection" = "MIMIC model-selection",
+  "MIMIC out-of-time validation" = "MIMIC out-of-time",
+  "eICU external validation" = "eICU external"
+)
 
-table2 <- performance_table %>%
-  filter(model == "sodium_only_logistic") %>%
+table2 <- locked_performance_table %>%
   mutate(cohort = factor(cohort, levels = cohort_order)) %>%
   arrange(cohort) %>%
   transmute(
@@ -405,9 +641,7 @@ table2 <- performance_table %>%
     `Calibration slope (95% CI)` = sprintf("%.3f (%.3f-%.3f)", calibration_slope, calibration_slope_low, calibration_slope_high)
   )
 write_csv(table2, file.path(table_dir, "table2_final_model_performance.csv"))
-show_table(table2, "Table 2. Performance of the locked primary sodium-dynamics model across validation cohorts.")
-
-primary_pred <- prediction_frames %>% filter(model == "sodium_only_logistic")
+show_table(table2, "Table 2. Performance of the locked refitted last-sodium model in independent validation cohorts.")
 threshold_table <- bind_rows(lapply(split(primary_pred, primary_pred$cohort), function(df) {
   threshold_metrics(df$observed, df$predicted_probability, unique(df$cohort))
 })) %>%
@@ -415,22 +649,193 @@ threshold_table <- bind_rows(lapply(split(primary_pred, primary_pred$cohort), fu
   arrange(cohort, threshold)
 write_csv(threshold_table, file.path(supp_dir, "supp_table8_clinical_threshold_metrics.csv"))
 
-make_table1_row <- function(label, var, type) {
+sodium_availability <- bind_rows(lapply(list(
+  `MIMIC train` = train,
+  `MIMIC temporal model-selection` = internal,
+  `MIMIC out-of-time validation` = oot,
+  `eICU external validation` = eicu
+), function(df) {
+  tibble(
+    n = nrow(df),
+    events = sum(df[[outcome_var]], na.rm = TRUE),
+    sodium_measurements_24h_median_iqr = format_median_iqr(df$sodium_n_24h, digits = 0),
+    one_sodium_measurement_24h_n = sum(df$sodium_n_24h == 1, na.rm = TRUE),
+    one_sodium_measurement_24h_percent = round(100 * mean(df$sodium_n_24h == 1, na.rm = TRUE), 1),
+    sodium_delta_missing_n = sum(is.na(df$sodium_delta_24h)),
+    sodium_delta_missing_percent = round(100 * mean(is.na(df$sodium_delta_24h)), 1),
+    sodium_n_source = paste(unique(df$sodium_n_24h_source), collapse = "; "),
+    sodium_last_source = paste(unique(df$sodium_last_24h_source), collapse = "; ")
+  )
+}), .id = "cohort") %>%
+  mutate(training_median_sodium_delta_imputed = unname(train_medians_sodium["sodium_delta_24h"]))
+write_csv(sodium_availability, file.path(supp_dir, "supp_table14_first_day_sodium_measurement_availability.csv"))
+
+prediction_horizon_summary <- bind_rows(lapply(list(
+  `MIMIC train` = train,
+  `MIMIC temporal model-selection` = internal,
+  `MIMIC out-of-time validation` = oot,
+  `eICU external validation` = eicu
+), function(df) {
+  event_df <- df %>% filter(.data[[outcome_var]] == 1)
+  tibble(
+    n = nrow(df),
+    events = sum(df[[outcome_var]], na.rm = TRUE),
+    last_sodium_time_from_icu_admission_h_median_iqr = format_median_iqr(df$sodium_last_time_24h_hour),
+    last_sodium_measured_18_24h_n = sum(df$sodium_last_time_24h_hour >= 18 & df$sodium_last_time_24h_hour <= 24, na.rm = TRUE),
+    last_sodium_measured_18_24h_percent = round(100 * mean(df$sodium_last_time_24h_hour >= 18 & df$sodium_last_time_24h_hour <= 24, na.rm = TRUE), 1),
+    first_hypernatremia_time_from_icu_admission_h_median_iqr = if (nrow(event_df) > 0) format_median_iqr(event_df$first_iah_time_24_72h_hour) else NA_character_,
+    predictor_to_first_hypernatremia_h_median_iqr = if (nrow(event_df) > 0) format_median_iqr(event_df$prediction_to_iah_hours) else NA_character_,
+    events_with_first_hypernatremia_within_6h_after_landmark_n = sum(event_df$first_iah_time_24_72h_hour <= 30, na.rm = TRUE),
+    events_with_first_hypernatremia_within_6h_after_landmark_percent = if (nrow(event_df) > 0) round(100 * mean(event_df$first_iah_time_24_72h_hour <= 30, na.rm = TRUE), 1) else NA_real_,
+    events_with_predictor_to_event_interval_lt_6h_n = sum(event_df$prediction_to_iah_hours < 6, na.rm = TRUE),
+    events_with_predictor_to_event_interval_lt_6h_percent = if (nrow(event_df) > 0) round(100 * mean(event_df$prediction_to_iah_hours < 6, na.rm = TRUE), 1) else NA_real_
+  )
+}), .id = "cohort")
+write_csv(prediction_horizon_summary, file.path(supp_dir, "supp_table17_prediction_horizon_summary.csv"))
+
+make_interval_sensitivity <- function(df, analysis_label, filter_expr) {
+  sens_df <- df %>% filter({{ filter_expr }})
+  if (nrow(sens_df) == 0 || length(unique(sens_df$observed)) < 2) {
+    return(tibble())
+  }
+  summarise_predictions(
+    sens_df$observed,
+    sens_df$predicted_probability,
+    analysis_label,
+    unique(sens_df$cohort)
+  ) %>%
+    mutate(
+      excluded_events = sum(df$observed == 1) - sum(sens_df$observed == 1),
+      retained_n = nrow(sens_df),
+      retained_events = sum(sens_df$observed)
+    )
+}
+
+minimum_interval_sensitivity <- bind_rows(lapply(split(primary_pred, primary_pred$cohort), function(df) {
+  bind_rows(
+    make_interval_sensitivity(
+      df,
+      "exclude_events_within_6h_after_landmark",
+      !(observed == 1 & first_iah_time_24_72h_hour <= 30)
+    ),
+    make_interval_sensitivity(
+      df,
+      "require_predictor_to_event_interval_at_least_6h",
+      !(observed == 1 & prediction_to_iah_hours < 6)
+    )
+  )
+}))
+write_csv(minimum_interval_sensitivity, file.path(supp_dir, "supp_table18_minimum_prediction_interval_sensitivity.csv"))
+
+eicu_primary_pred <- primary_pred %>%
+  filter(cohort == "eICU external validation", !is.na(hospital_id))
+
+if (nrow(eicu_primary_pred) > 0 && length(unique(eicu_primary_pred$hospital_id)) > 1) {
+  eicu_cluster_bootstrap <- tibble(
+    metric = c("AUROC", "AUPRC", "Brier score", "Calibration intercept", "Calibration slope"),
+    estimate = c(
+      as.numeric(pROC::auc(pROC::roc(eicu_primary_pred$observed, eicu_primary_pred$predicted_probability, quiet = TRUE))),
+      calc_auprc(eicu_primary_pred$observed, eicu_primary_pred$predicted_probability),
+      mean((eicu_primary_pred$predicted_probability - eicu_primary_pred$observed) ^ 2),
+      calc_calibration(eicu_primary_pred$observed, eicu_primary_pred$predicted_probability)$calibration_intercept,
+      calc_calibration(eicu_primary_pred$observed, eicu_primary_pred$predicted_probability)$calibration_slope
+    ),
+    cluster_bootstrap_low = c(
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) as.numeric(pROC::auc(pROC::roc(y, p, quiet = TRUE))), seed = 2026071601)[1],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", calc_auprc, seed = 2026071602)[1],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) mean((p - y) ^ 2), seed = 2026071603)[1],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) calc_calibration(y, p)$calibration_intercept, seed = 2026071604)[1],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) calc_calibration(y, p)$calibration_slope, seed = 2026071605)[1]
+    ),
+    cluster_bootstrap_high = c(
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) as.numeric(pROC::auc(pROC::roc(y, p, quiet = TRUE))), seed = 2026071601)[2],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", calc_auprc, seed = 2026071602)[2],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) mean((p - y) ^ 2), seed = 2026071603)[2],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) calc_calibration(y, p)$calibration_intercept, seed = 2026071604)[2],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) calc_calibration(y, p)$calibration_slope, seed = 2026071605)[2]
+    ),
+    bootstrap_unit = "hospital",
+    n_hospitals = length(unique(eicu_primary_pred$hospital_id))
+  )
+  write_csv(eicu_cluster_bootstrap, file.path(supp_dir, "supp_table15_eicu_hospital_cluster_bootstrap_primary_model.csv"))
+}
+
+if (nrow(eicu_primary_pred) > 0 && "person_id" %in% names(eicu_primary_pred)) {
+  eicu_patient_counts <- eicu_primary_pred %>%
+    count(person_id, name = "encounter_n")
+  eicu_patient_repetition <- tibble(
+    encounters = nrow(eicu_primary_pred),
+    unique_patients = n_distinct(eicu_primary_pred$person_id),
+    patients_with_multiple_encounters = sum(eicu_patient_counts$encounter_n > 1),
+    extra_encounters_from_repeated_patients = nrow(eicu_primary_pred) - n_distinct(eicu_primary_pred$person_id)
+  )
+  write_csv(eicu_patient_repetition, file.path(supp_dir, "supp_table19_eicu_repeated_patient_summary.csv"))
+
+  eicu_first_patient_pred <- eicu_primary_pred %>%
+    arrange(person_id, encounter_id, icu_stay_id) %>%
+    group_by(person_id) %>%
+    slice(1) %>%
+    ungroup()
+  if (length(unique(eicu_first_patient_pred$observed)) == 2) {
+    eicu_first_patient_performance <- summarise_predictions(
+      eicu_first_patient_pred$observed,
+      eicu_first_patient_pred$predicted_probability,
+      "eicu_one_encounter_per_patient_sensitivity",
+      "eICU external validation"
+    )
+    write_csv(eicu_first_patient_performance, file.path(supp_dir, "supp_table20_eicu_one_encounter_per_patient_sensitivity.csv"))
+  }
+}
+
+locked_spline_fit <- glm(
+  iah_24_72h_flag ~ splines::ns(sodium_last_24h, df = 3),
+  data = development_last_sodium,
+  family = binomial()
+)
+
+linearity_prediction_frames <- bind_rows(lapply(names(locked_eval_cohorts), function(cohort_name) {
+  df <- locked_eval_cohorts[[cohort_name]]
+  df_i <- impute_medians(df, sodium_last_var, development_medians_last_sodium)
+  tibble(
+    cohort = cohort_name,
+    observed = df_i[[outcome_var]],
+    linear_last_sodium = predict_locked_last_sodium(df_i),
+    spline_last_sodium_df3 = as.numeric(predict(locked_spline_fit, newdata = df_i, type = "response"))
+  ) %>%
+    pivot_longer(
+      cols = c(linear_last_sodium, spline_last_sodium_df3),
+      names_to = "model",
+      values_to = "predicted_probability"
+    )
+}))
+
+linearity_check <- bind_rows(lapply(
+  split(linearity_prediction_frames, list(linearity_prediction_frames$cohort, linearity_prediction_frames$model), drop = TRUE),
+  function(df) summarise_predictions(df$observed, df$predicted_probability, unique(df$model), unique(df$cohort))
+)) %>%
+  mutate(
+    development_aic = case_when(
+      model == "linear_last_sodium" ~ AIC(locked_last_sodium_fit),
+      model == "spline_last_sodium_df3" ~ AIC(locked_spline_fit),
+      TRUE ~ NA_real_
+    )
+  )
+write_csv(linearity_check, file.path(supp_dir, "supp_table21_linearity_check_last_sodium.csv"))
+
+make_table1_row <- function(label, var, type, digits = 2) {
   cohorts_table <- list(
-    Overall = bind_rows(mimic, eicu),
     `MIMIC train` = train,
-    `MIMIC internal temporal validation` = internal,
+    `MIMIC temporal model-selection` = internal,
     `MIMIC out-of-time validation` = oot,
     `eICU external validation` = eicu
   )
   values <- lapply(cohorts_table, function(df) {
-    if (type == "continuous") format_median_iqr(df[[var]]) else format_n_percent(df[[var]])
+    if (type == "continuous") format_median_iqr(df[[var]], digits = digits) else format_n_percent(df[[var]])
   })
   tibble(
     Characteristic = label,
-    Overall = values$Overall,
     `MIMIC train` = values$`MIMIC train`,
-    `MIMIC internal temporal validation` = values$`MIMIC internal temporal validation`,
+    `MIMIC temporal model-selection` = values$`MIMIC temporal model-selection`,
     `MIMIC out-of-time validation` = values$`MIMIC out-of-time validation`,
     `eICU external validation` = values$`eICU external validation`
   )
@@ -438,29 +843,45 @@ make_table1_row <- function(label, var, type) {
 
 table1 <- bind_rows(
   tibble(
-    Characteristic = "N",
-    Overall = as.character(nrow(bind_rows(mimic, eicu))),
+    Characteristic = "No. of patients/encounters",
     `MIMIC train` = as.character(nrow(train)),
-    `MIMIC internal temporal validation` = as.character(nrow(internal)),
+    `MIMIC temporal model-selection` = as.character(nrow(internal)),
     `MIMIC out-of-time validation` = as.character(nrow(oot)),
     `eICU external validation` = as.character(nrow(eicu))
   ),
-  make_table1_row("Age, median [IQR]", "age", "continuous"),
+  make_table1_row("Age, years, median [IQR]", "age", "continuous", digits = 0),
   make_table1_row("Male sex, n (%)", "sex_male", "binary"),
-  make_table1_row("SOFA score within 24 h, median [IQR]", "sofa_24h", "continuous"),
-  make_table1_row("Urine output within 24 h, median [IQR]", "urine_output_24h", "continuous"),
-  make_table1_row("Net fluid balance within 24 h, median [IQR]", "net_fluid_balance_24h", "continuous"),
+  make_table1_row("SOFA score within 24 h, median [IQR]", "sofa_24h", "continuous", digits = 0),
+  make_table1_row("Urine output within 24 h, mL, median [IQR]", "urine_output_24h", "continuous", digits = 0),
+  make_table1_row("Net fluid balance within 24 h, mL, median [IQR]", "net_fluid_balance_24h", "continuous", digits = 0),
   make_table1_row("Diuretic exposure within 24 h, n (%)", "diuretic_any_24h", "binary"),
-  make_table1_row("First sodium within 24 h, median [IQR]", "sodium_first_24h", "continuous"),
-  make_table1_row("Maximum sodium within 24 h, median [IQR]", "sodium_max_24h", "continuous"),
-  make_table1_row("Sodium change within 24 h, median [IQR]", "sodium_delta_24h", "continuous"),
-  make_table1_row("Maximum creatinine within 24 h, median [IQR]", "creatinine_max_24h", "continuous"),
-  make_table1_row("First blood urea nitrogen within 24 h, median [IQR]", "bun_first_24h", "continuous"),
-  make_table1_row("Maximum lactate within 24 h, median [IQR]", "lactate_max_24h", "continuous"),
+  make_table1_row("Last sodium within 24 h, mmol/L, median [IQR]", "sodium_last_24h", "continuous", digits = 1),
+  make_table1_row("Maximum sodium within 24 h, mmol/L, median [IQR]", "sodium_max_24h", "continuous", digits = 1),
+  make_table1_row("No. of sodium measurements within 24 h, median [IQR]", "sodium_n_24h", "continuous", digits = 0),
+  make_table1_row("Maximum creatinine within 24 h, mg/dL, median [IQR]", "creatinine_max_24h", "continuous", digits = 2),
+  make_table1_row("First blood urea nitrogen within 24 h, mg/dL, median [IQR]", "bun_first_24h", "continuous", digits = 1),
+  make_table1_row("Maximum lactate within 24 h, mmol/L, median [IQR]", "lactate_max_24h", "continuous", digits = 1),
   make_table1_row("ICU-acquired hypernatremia, n (%)", outcome_var, "binary")
 )
 write_csv(table1, file.path(table_dir, "table1_baseline_characteristics.csv"))
 show_table(table1, "Table 1. Baseline characteristics across derivation and validation cohorts.")
+
+missingness_by_cohort <- bind_rows(lapply(list(
+  `MIMIC train` = train,
+  `MIMIC temporal model-selection` = internal,
+  `MIMIC out-of-time validation` = oot,
+  `eICU external validation` = eicu
+), function(df) {
+  bind_rows(lapply(c(model_vars, sodium_last_var, sodium_n_var), function(var_name) {
+    tibble(
+      variable = var_name,
+      n = nrow(df),
+      missing_n = sum(is.na(df[[var_name]])),
+      missing_percent = round(100 * mean(is.na(df[[var_name]])), 1)
+    )
+  }))
+}), .id = "cohort")
+write_csv(missingness_by_cohort, file.path(supp_dir, "supp_table6_missingness_by_cohort.csv"))
 
 fmt_n <- function(x) format(x, big.mark = ",", trim = TRUE, scientific = FALSE)
 flow_n <- function(flow, step_name) flow$n[match(step_name, flow$step)]
@@ -568,7 +989,7 @@ mimic_split_boxes <- tibble(
   line = "split",
   label = c(
     flow_label("Training cohort", m_train, mimic_events$events[mimic_events$step == "train"]),
-    flow_label("Internal temporal\nvalidation", m_internal, mimic_events$events[mimic_events$step == "internal_temporal_validation"]),
+    flow_label("Temporal model-selection\ncohort", m_internal, mimic_events$events[mimic_events$step == "internal_temporal_validation"]),
     flow_label("Out-of-time\nvalidation", m_oot, mimic_events$events[mimic_events$step == "out_of_time_validation"])
   )
 )
@@ -644,71 +1065,88 @@ save_plot(flow_plot, "figure1_cohort_flowchart", width = 12.8, height = 8.2)
 roc_df <- bind_rows(lapply(split(primary_pred, primary_pred$cohort), function(df) {
   roc_obj <- pROC::roc(df$observed, df$predicted_probability, quiet = TRUE)
   ci <- as.numeric(pROC::ci.auc(roc_obj))
+  cohort_name <- as.character(unique(df$cohort))
   tibble(
     false_positive_rate = 1 - roc_obj$specificities,
     true_positive_rate = roc_obj$sensitivities,
     cohort = unique(df$cohort),
-    auc_label = sprintf("%s\n(AUC %.3f, 95%% CI %.3f-%.3f)", unique(df$cohort), as.numeric(pROC::auc(roc_obj)), ci[1], ci[3])
+    auc_label = sprintf("%s: AUC %.3f (95%% CI %.3f-%.3f)", cohort_short_labels[cohort_name], as.numeric(pROC::auc(roc_obj)), ci[1], ci[3])
   )
-}))
+})) %>%
+  mutate(cohort = factor(cohort, levels = cohort_order))
 roc_labels <- roc_df %>% distinct(cohort, auc_label)
 roc_plot <- ggplot(roc_df, aes(false_positive_rate, true_positive_rate, color = cohort)) +
-  geom_line(linewidth = 1.0) +
-  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  geom_line(linewidth = 0.65) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey55", linewidth = 0.35) +
   scale_color_manual(
-    values = c(
-      "eICU external validation" = "#1b9e77",
-      "MIMIC internal temporal validation" = "#d95f02",
-      "MIMIC out-of-time validation" = "#7570b3"
-    ),
+    values = cohort_palette,
     labels = setNames(roc_labels$auc_label, roc_labels$cohort)
   ) +
+  scale_x_continuous(breaks = seq(0, 1, by = 0.25), expand = expansion(mult = c(0.01, 0.01))) +
+  scale_y_continuous(breaks = seq(0, 1, by = 0.25), expand = expansion(mult = c(0.01, 0.01))) +
   coord_equal() +
-  labs(x = "1 - Specificity", y = "Sensitivity", color = NULL, title = "ROC curves of the primary sodium-dynamics model") +
-  theme_bw() +
+  labs(x = "1 - Specificity", y = "Sensitivity", color = NULL) +
+  theme_submission_figure(base_size = 8) +
   guides(color = guide_legend(nrow = 3, byrow = TRUE)) +
-  theme(legend.position = "bottom", legend.text = element_text(size = 8.5), plot.margin = margin(10, 14, 24, 10))
-save_plot(roc_plot, "figure2_roc_validation", width = 8.5, height = 7.4)
+  theme(legend.position = "bottom", legend.text = element_text(size = 6.3))
+save_plot(roc_plot, "figure2_roc_validation", width = 4.9, height = 4.8)
 
 calibration_df <- bind_rows(lapply(split(primary_pred, primary_pred$cohort), function(df) {
-  make_calibration_bins(df$observed, df$predicted_probability) %>% mutate(cohort = unique(df$cohort))
-}))
+  bins <- ifelse(unique(df$cohort) == "MIMIC out-of-time validation", 5, 10)
+  make_calibration_bins(df$observed, df$predicted_probability, n_bins = bins) %>% mutate(cohort = unique(df$cohort))
+})) %>%
+  mutate(cohort = factor(cohort, levels = cohort_order))
+calibration_limit <- max(c(calibration_df$mean_predicted, calibration_df$mean_observed), na.rm = TRUE)
+calibration_limit <- min(0.45, max(0.20, ceiling(calibration_limit * 22) / 20))
 calibration_plot <- ggplot(calibration_df, aes(mean_predicted, mean_observed)) +
-  geom_point(size = 2.2, color = "#1b6ca8") +
-  geom_line(linewidth = 0.7, color = "#1b6ca8") +
-  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey45") +
-  facet_wrap(~cohort) +
-  labs(x = "Mean predicted risk", y = "Observed event rate", title = "Calibration of the primary sodium-dynamics model") +
-  theme_bw()
-save_plot(calibration_plot, "figure3_calibration_validation", width = 10, height = 6)
+  geom_point(size = 1.6, color = "#4477AA") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey55", linewidth = 0.35) +
+  facet_wrap(~cohort, nrow = 1) +
+  coord_equal(xlim = c(0, calibration_limit), ylim = c(0, calibration_limit), expand = FALSE) +
+  labs(x = "Mean predicted risk", y = "Observed event rate") +
+  theme_submission_figure(base_size = 8)
+save_plot(calibration_plot, "figure3_calibration_validation", width = 7.2, height = 2.7)
 
 dca_df <- bind_rows(lapply(split(primary_pred, primary_pred$cohort), function(df) {
   make_dca_df(df$observed, df$predicted_probability, unique(df$cohort))
-}))
+})) %>%
+  mutate(
+    cohort = factor(cohort, levels = cohort_order),
+    strategy = factor(strategy, levels = names(strategy_palette))
+  )
+dca_summary <- dca_df %>%
+  pivot_wider(names_from = strategy, values_from = net_benefit) %>%
+  group_by(cohort) %>%
+  summarise(
+    threshold_range_evaluated = "0.01-0.30",
+    thresholds_model_above_treat_none = paste(sprintf("%.2f", threshold[`Model` > `Treat none`]), collapse = ", "),
+    thresholds_model_above_treat_all = paste(sprintf("%.2f", threshold[`Model` > `Treat all`]), collapse = ", "),
+    .groups = "drop"
+  )
+write_csv(dca_summary, file.path(supp_dir, "supp_table16_decision_curve_threshold_summary.csv"))
 dca_plot <- ggplot(dca_df, aes(threshold, net_benefit, color = strategy)) +
-  geom_line(linewidth = 0.9) +
-  facet_wrap(~cohort) +
-  scale_color_manual(values = c("Model" = "#c0392b", "Treat all" = "#2c3e50", "Treat none" = "#7f8c8d")) +
+  geom_line(aes(linetype = strategy), linewidth = 0.55) +
+  facet_wrap(~cohort, nrow = 1) +
+  scale_color_manual(values = strategy_palette) +
+  scale_linetype_manual(values = c("Model" = "solid", "Treat all" = "22", "Treat none" = "dotted")) +
+  scale_x_continuous(breaks = seq(0, 0.30, by = 0.10), labels = scales::percent_format(accuracy = 1)) +
   coord_cartesian(xlim = c(0, 0.30)) +
-  labs(x = "Threshold probability", y = "Net benefit", color = NULL, title = "Decision curve analysis of the primary sodium-dynamics model") +
-  theme_bw() +
+  labs(x = "Threshold probability", y = "Net benefit", color = NULL, linetype = NULL) +
+  theme_submission_figure(base_size = 8) +
   theme(legend.position = "bottom")
-save_plot(dca_plot, "figure4_dca_validation", width = 10, height = 6)
+save_plot(dca_plot, "figure4_dca_validation", width = 7.2, height = 2.7)
 
-coef_df <- as.data.frame(coef(summary(sodium_fit))) %>%
+coef_df <- as.data.frame(coef(summary(locked_last_sodium_fit))) %>%
   tibble::rownames_to_column("model_term") %>%
   transmute(
     variable = recode(
       model_term,
       `(Intercept)` = "Intercept",
-      sodium_first_24h = "First sodium within 24 h",
-      sodium_max_24h = "Maximum sodium within 24 h",
-      sodium_delta_24h = "Sodium change within 24 h"
+      sodium_last_24h = "Last sodium within 24 h"
     ),
     model_term = model_term,
     unit = case_when(
       variable == "Intercept" ~ "not applicable",
-      variable == "Sodium change within 24 h" ~ "per 1 mmol/L increase in last-minus-first sodium",
       TRUE ~ "per 1 mmol/L increase"
     ),
     coefficient_log_odds = Estimate,
@@ -717,26 +1155,42 @@ coef_df <- as.data.frame(coef(summary(sodium_fit))) %>%
     odds_ratio_high = if_else(variable == "Intercept", NA_real_, exp(Estimate + 1.96 * `Std. Error`)),
     p_value = `Pr(>|z|)`
   )
-write_csv(coef_df, file.path(supp_dir, "supp_table13_sodium_only_coefficients.csv"))
+write_csv(coef_df, file.path(supp_dir, "supp_table13_primary_last_sodium_coefficients.csv"))
 
-coef_plot <- coef_df %>%
-  filter(variable != "Intercept") %>%
-  mutate(variable = reorder(variable, odds_ratio)) %>%
-  ggplot(aes(odds_ratio, variable)) +
-  geom_vline(xintercept = 1, linetype = "dashed", color = "grey55") +
-  geom_errorbar(aes(xmin = odds_ratio_low, xmax = odds_ratio_high), width = 0.18, color = "#2c6f9e", orientation = "y") +
-  geom_point(size = 3, color = "#c0392b") +
-  scale_x_log10() +
-  labs(x = "Odds ratio per unit increase", y = NULL, title = "Coefficients of the primary sodium-dynamics model") +
-  theme_bw()
-save_plot(coef_plot, "figure5_sodium_coefficients", width = 8, height = 4.8)
+risk_curve_df <- tibble(
+  sodium_last_24h = seq(
+    floor(min(development$sodium_last_24h, oot$sodium_last_24h, eicu$sodium_last_24h, na.rm = TRUE)),
+    145,
+    by = 0.1
+  )
+) %>%
+  mutate(predicted_probability = as.numeric(predict(locked_last_sodium_fit, newdata = ., type = "response")))
+
+risk_curve_plot <- ggplot(risk_curve_df, aes(sodium_last_24h, predicted_probability)) +
+  geom_line(color = "#4477AA", linewidth = 0.75) +
+  geom_rug(
+    data = development %>% filter(!is.na(sodium_last_24h)),
+    aes(x = sodium_last_24h),
+    inherit.aes = FALSE,
+    sides = "b",
+    alpha = 0.15,
+    linewidth = 0.2
+  ) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  coord_cartesian(xlim = c(130, 145)) +
+  labs(
+    x = "Last serum sodium within first 24 h, mmol/L",
+    y = "Model-predicted risk"
+  ) +
+  theme_submission_figure(base_size = 8)
+save_plot(risk_curve_plot, "figure5_predicted_risk_curve", width = 4.2, height = 3.0)
 
 if (!is.null(mimic_monitor) && !is.null(eicu_monitor)) {
   monitor_all <- bind_rows(mimic_monitor, eicu_monitor) %>%
     mutate(
       cohort = case_when(
         source_db == "mimic" & time_split == "train" ~ "MIMIC train",
-        source_db == "mimic" & time_split == "internal_temporal_val" ~ "MIMIC internal temporal validation",
+        source_db == "mimic" & time_split == "internal_temporal_val" ~ "MIMIC temporal model-selection",
         source_db == "mimic" & time_split == "out_of_time_val" ~ "MIMIC out-of-time validation",
         source_db == "eicu" ~ "eICU external validation",
         TRUE ~ "Other"
@@ -755,7 +1209,68 @@ if (!is.null(mimic_monitor) && !is.null(eicu_monitor)) {
       .groups = "drop"
     )
   write_csv(followup_summary, file.path(supp_dir, "supp_table10_followup_sodium_monitoring_summary.csv"))
+
+  strict_ids <- monitor_all %>%
+    filter(full_followup_72h_flag == 1, daily_sodium_monitoring_flag == 1) %>%
+    select(source_db, icu_stay_id)
+
+  strict_primary_pred <- primary_pred %>%
+    inner_join(strict_ids, by = c("source_db", "icu_stay_id"))
+
+  if (nrow(strict_primary_pred) > 0) {
+    strict_performance <- bind_rows(lapply(
+      split(strict_primary_pred, strict_primary_pred$cohort),
+      function(df) summarise_predictions(
+        df$observed,
+        df$predicted_probability,
+        "primary_last_sodium_strict_monitoring",
+        unique(df$cohort)
+      )
+    )) %>%
+      mutate(cohort = factor(cohort, levels = cohort_order)) %>%
+      arrange(cohort)
+    write_csv(strict_performance, file.path(supp_dir, "supp_table9_strict_followup_sodium_monitoring_sensitivity.csv"))
+  }
+
+  recalibrate_probabilities <- function(obs, prob, mode = c("intercept", "slope_intercept")) {
+    mode <- match.arg(mode)
+    logit_p <- qlogis(clip_prob(prob))
+    if (mode == "intercept") {
+      fit <- glm(obs ~ 1 + offset(logit_p), family = binomial())
+      plogis(unname(coef(fit)[1]) + logit_p)
+    } else {
+      fit <- glm(obs ~ logit_p, family = binomial())
+      plogis(unname(coef(fit)[1]) + unname(coef(fit)[2]) * logit_p)
+    }
+  }
+
+  recalibration_sets <- list(
+    `eICU full external validation` = primary_pred %>% filter(cohort == "eICU external validation"),
+    `eICU strict monitoring subset` = strict_primary_pred %>% filter(cohort == "eICU external validation")
+  )
+  recalibration_table <- bind_rows(lapply(names(recalibration_sets), function(set_name) {
+    df <- recalibration_sets[[set_name]]
+    if (nrow(df) == 0) {
+      return(NULL)
+    }
+    direct_prob <- df$predicted_probability
+    intercept_prob <- recalibrate_probabilities(df$observed, direct_prob, mode = "intercept")
+    slope_prob <- recalibrate_probabilities(df$observed, direct_prob, mode = "slope_intercept")
+    tibble(
+      analysis_set = set_name,
+      n = nrow(df),
+      events = sum(df$observed),
+      direct_brier = mean((direct_prob - df$observed) ^ 2),
+      intercept_only_brier = mean((intercept_prob - df$observed) ^ 2),
+      intercept_slope_brier = mean((slope_prob - df$observed) ^ 2),
+      direct_mean_predicted_risk = mean(direct_prob),
+      observed_event_rate = mean(df$observed)
+    )
+  }))
+  write_csv(recalibration_table, file.path(supp_dir, "supp_table12_eicu_recalibration_sensitivity.csv"))
 }
+
+capture.output(sessionInfo(), file = file.path(archive_root, "sessionInfo.txt"))
 
 message("Public reproducible analysis completed.")
 message("Tables saved to: ", table_dir)

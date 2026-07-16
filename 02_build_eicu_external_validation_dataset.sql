@@ -206,6 +206,7 @@ CREATE MATERIALIZED VIEW bdmcc.eicu_ss_iah_lab24_long AS
 WITH raw AS (
     SELECT
         i.patientunitstayid,
+        l.labid,
         l.labResultOffset,
         l.labResult,
         CASE
@@ -233,11 +234,11 @@ SELECT
     *,
     ROW_NUMBER() OVER (
         PARTITION BY patientunitstayid, analyte
-        ORDER BY labResultOffset, labResult
+        ORDER BY labResultOffset, labid
     ) AS rn_first,
     ROW_NUMBER() OVER (
         PARTITION BY patientunitstayid, analyte
-        ORDER BY labResultOffset DESC, labResult DESC
+        ORDER BY labResultOffset DESC, labid DESC
     ) AS rn_last
 FROM raw
 WHERE analyte IS NOT NULL;
@@ -253,6 +254,8 @@ SELECT
     MAX(CASE WHEN analyte = 'sodium'       AND rn_first = 1 THEN labResult END) AS sodium_first_24h,
     MAX(CASE WHEN analyte = 'sodium'       AND rn_last  = 1 THEN labResult END) AS sodium_last_24h,
     MAX(CASE WHEN analyte = 'sodium'                          THEN labResult END) AS sodium_max_24h,
+    MAX(CASE WHEN analyte = 'sodium'       AND rn_first = 1 THEN labResultOffset END) AS sodium_first_offset_24h_min,
+    MAX(CASE WHEN analyte = 'sodium'       AND rn_last  = 1 THEN labResultOffset END) AS sodium_last_offset_24h_min,
 
     MAX(CASE WHEN analyte = 'chloride'     AND rn_first = 1 THEN labResult END) AS chloride_first_24h,
     MAX(CASE WHEN analyte = 'potassium'    AND rn_first = 1 THEN labResult END) AS potassium_first_24h,
@@ -737,7 +740,11 @@ SELECT
     COALESCE(sup.mechanical_ventilation_24h,0) AS mechanical_ventilation_24h,
     COALESCE(v.vasopressor_any_24h,0) AS vasopressor_any_24h,
     l.sodium_first_24h,
+    l.sodium_last_24h,
     l.sodium_max_24h,
+    l.sodium_n_24h,
+    l.sodium_first_offset_24h_min / 60.0 AS sodium_first_time_24h_hour,
+    l.sodium_last_offset_24h_min / 60.0 AS sodium_last_time_24h_hour,
     l.sodium_delta_24h,
     l.chloride_first_24h,
     l.potassium_first_24h,
@@ -775,7 +782,7 @@ CREATE INDEX IF NOT EXISTS idx_eicu_ss_iah_feature_core_24h_stay
 -- 12. Final harmonized modeling dataset
 -- Main-analysis inclusion:
 --   * septic_shock_24h_flag = 1
---   * baseline sodium available
+--   * at least one first-day laboratory sodium value available
 --   * no hypernatremia in the first 24 h
 --   * sodium measured in 24-72 h
 -- -----------------------------------------------------------------------------
@@ -783,7 +790,7 @@ DROP MATERIALIZED VIEW IF EXISTS bdmcc.eicu_final_model_dataset CASCADE;
 CREATE MATERIALIZED VIEW bdmcc.eicu_final_model_dataset AS
 SELECT
     'eicu'::text AS source_db,
-    c.patienthealthsystemstayid::bigint AS person_id,
+    c.uniquepid::text AS person_id,
     c.patienthealthsystemstayid::bigint AS encounter_id,
     c.patientunitstayid::bigint AS icu_stay_id,
     c.hospitalid::bigint AS hospital_id,
@@ -806,7 +813,11 @@ SELECT
     f.mechanical_ventilation_24h,
     f.vasopressor_any_24h,
     f.sodium_first_24h,
+    f.sodium_last_24h,
     f.sodium_max_24h,
+    f.sodium_n_24h,
+    f.sodium_first_time_24h_hour,
+    f.sodium_last_time_24h_hour,
     f.sodium_delta_24h,
     f.chloride_first_24h,
     f.potassium_first_24h,
@@ -832,6 +843,13 @@ SELECT
     o.sodium_measured_24_72h_flag,
     o.full_followup_72h_flag,
     o.iah_24_72h_flag,
+    o.first_iah_offset_24_72h / 60.0 AS first_iah_time_24_72h_hour,
+    CASE
+        WHEN o.first_iah_offset_24_72h IS NOT NULL
+         AND f.sodium_last_time_24h_hour IS NOT NULL
+        THEN o.first_iah_offset_24_72h / 60.0 - f.sodium_last_time_24h_hour
+        ELSE NULL
+    END AS prediction_to_iah_hours,
 
     NULL::int AS approx_start,
     NULL::int AS approx_end,
@@ -843,6 +861,7 @@ LEFT JOIN bdmcc.eicu_ss_iah_outcome_24_72h o
   ON c.patientunitstayid = o.patientunitstayid
 WHERE c.septic_shock_24h_flag = 1
   AND c.baseline_sodium IS NOT NULL
+  AND f.sodium_last_24h IS NOT NULL
   AND COALESCE(c.baseline_hypernatremia_24h_flag, 0) = 0
   AND COALESCE(o.sodium_measured_24_72h_flag,0) = 1;
 

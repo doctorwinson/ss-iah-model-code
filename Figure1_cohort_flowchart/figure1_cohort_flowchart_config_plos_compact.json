@@ -1,0 +1,166 @@
+{
+  "figure_title": "",
+  "layout": {
+    "min_fig_w": 7.0,
+    "main_w": 1.57,
+    "main_h": 0.70,
+    "exclusion_w": 1.70,
+    "exclusion_h": 0.62,
+    "exclusion_gap": 0.12,
+    "outcome_w": 1.18,
+    "outcome_h": 0.62,
+    "outcome_gap": 0.06,
+    "outcome_visible_gap": 0.55,
+    "panel_gap": 0.18,
+    "panel_margin": 0.13,
+    "main_y_start": 8.95,
+    "main_step_gap": 0.99
+  },
+  "cohorts": [
+    {
+      "name": "MIMIC-IV v3.1",
+      "main_flow": [
+        {
+          "label": "Adult ICU stay >=24 h",
+          "n": "51,838"
+        },
+        {
+          "label": "Suspected infection",
+          "n": "13,031"
+        },
+        {
+          "label": "Infection + SOFA >=2",
+          "n": "11,461"
+        },
+        {
+          "label": "Vasopressor exposure",
+          "n": "5,800"
+        },
+        {
+          "label": "Lactate >2 mmol/L",
+          "n": "3,660"
+        },
+        {
+          "label": "No first-day Na >145",
+          "n": "3,325"
+        },
+        {
+          "label": "Final MIMIC-IV cohort; events = 123",
+          "n": "2,534"
+        }
+      ],
+      "exclusions": [
+        {
+          "after_step": 1,
+          "label": "Excluded: no suspected infection",
+          "n": "38,807"
+        },
+        {
+          "after_step": 2,
+          "label": "Excluded: SOFA <2 or unavailable",
+          "n": "1,570"
+        },
+        {
+          "after_step": 3,
+          "label": "Excluded: no vasopressor exposure",
+          "n": "5,661"
+        },
+        {
+          "after_step": 4,
+          "label": "Excluded: lactate <=2 or unavailable",
+          "n": "2,140"
+        },
+        {
+          "after_step": 5,
+          "label": "Excluded: first-day hypernatremia",
+          "n": "335"
+        },
+        {
+          "after_step": 6,
+          "label": "Excluded: no follow-up Na (569) or ambiguous split (222)",
+          "n": "791"
+        }
+      ],
+      "final_groups": [
+        {
+          "label": "Train 76 events",
+          "n": "2,025"
+        },
+        {
+          "label": "Temporal 29 ev",
+          "n": "344"
+        },
+        {
+          "label": "OOT 18 events",
+          "n": "165"
+        }
+      ]
+    },
+    {
+      "name": "eICU-CRD",
+      "main_flow": [
+        {
+          "label": "Adult ICU stay >=24 h",
+          "n": "116,116"
+        },
+        {
+          "label": "Infection proxy",
+          "n": "15,422"
+        },
+        {
+          "label": "Infection + SOFAp >=2",
+          "n": "13,130"
+        },
+        {
+          "label": "Vasopressor exposure",
+          "n": "4,118"
+        },
+        {
+          "label": "Lactate >2 mmol/L",
+          "n": "1,761"
+        },
+        {
+          "label": "No first-day Na >145",
+          "n": "1,467"
+        },
+        {
+          "label": "Final eICU validation cohort; events = 153",
+          "n": "1,344"
+        }
+      ],
+      "exclusions": [
+        {
+          "after_step": 1,
+          "label": "Excluded: no infection",
+          "n": "100,694"
+        },
+        {
+          "after_step": 2,
+          "label": "Excluded: SOFAp <2 or unavailable",
+          "n": "2,292"
+        },
+        {
+          "after_step": 3,
+          "label": "Excluded: no vasopressor exposure",
+          "n": "9,012"
+        },
+        {
+          "after_step": 4,
+          "label": "Excluded: lactate <=2 or unavailable",
+          "n": "2,357"
+        },
+        {
+          "after_step": 5,
+          "label": "Excluded: first-day hypernatremia",
+          "n": "294"
+        },
+        {
+          "after_step": 6,
+          "label": "Excluded: no follow-up Na measurement",
+          "n": "123"
+        }
+      ],
+      "final_groups": []
+    }
+  ]
+}

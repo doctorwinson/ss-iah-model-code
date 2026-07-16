@@ -322,6 +322,7 @@ WITH raw AS (
         c.subject_id,
         c.hadm_id,
         c.stay_id,
+        le.labevent_id,
         le.charttime,
         le.valuenum,
         CASE
@@ -352,11 +353,11 @@ SELECT
     *,
     ROW_NUMBER() OVER (
         PARTITION BY stay_id, analyte
-        ORDER BY charttime, valuenum
+        ORDER BY charttime, labevent_id
     ) AS rn_first,
     ROW_NUMBER() OVER (
         PARTITION BY stay_id, analyte
-        ORDER BY charttime DESC, valuenum DESC
+        ORDER BY charttime DESC, labevent_id DESC
     ) AS rn_last
 FROM raw
 WHERE analyte IS NOT NULL;
@@ -371,6 +372,8 @@ SELECT
     MAX(CASE WHEN analyte = 'sodium'       AND rn_first = 1 THEN valuenum END) AS sodium_first_24h,
     MAX(CASE WHEN analyte = 'sodium'       AND rn_last  = 1 THEN valuenum END) AS sodium_last_24h,
     MAX(CASE WHEN analyte = 'sodium'                          THEN valuenum END) AS sodium_max_24h,
+    MAX(CASE WHEN analyte = 'sodium'       AND rn_first = 1 THEN charttime END) AS sodium_first_time_24h,
+    MAX(CASE WHEN analyte = 'sodium'       AND rn_last  = 1 THEN charttime END) AS sodium_last_time_24h,
 
     MAX(CASE WHEN analyte = 'chloride'     AND rn_first = 1 THEN valuenum END) AS chloride_first_24h,
     MAX(CASE WHEN analyte = 'potassium'    AND rn_first = 1 THEN valuenum END) AS potassium_first_24h,
@@ -545,7 +548,11 @@ SELECT
     COALESCE(d.mechanical_ventilation_24h,0) AS mechanical_ventilation_24h,
     COALESCE(ss.vasopressor_any_24h,0) AS vasopressor_any_24h,
     lb.sodium_first_24h,
+    lb.sodium_last_24h,
     lb.sodium_max_24h,
+    lb.sodium_n_24h,
+    EXTRACT(EPOCH FROM (lb.sodium_first_time_24h - c.intime))/3600.0 AS sodium_first_time_24h_hour,
+    EXTRACT(EPOCH FROM (lb.sodium_last_time_24h - c.intime))/3600.0 AS sodium_last_time_24h_hour,
     lb.sodium_delta_24h,
     lb.chloride_first_24h,
     lb.potassium_first_24h,
@@ -617,7 +624,7 @@ CREATE INDEX IF NOT EXISTS idx_mimic_ss_iah_time_split_stay
 -- 14. Final harmonized modeling dataset
 -- Main-analysis inclusion:
 --   * septic_shock_24h_flag = 1
---   * baseline sodium available
+--   * at least one first-day laboratory sodium value available
 --   * no hypernatremia in the first 24 h
 --   * sodium measured in 24-72 h
 --   * non-ambiguous temporal split
@@ -649,7 +656,11 @@ SELECT
     f.mechanical_ventilation_24h,
     f.vasopressor_any_24h,
     f.sodium_first_24h,
+    f.sodium_last_24h,
     f.sodium_max_24h,
+    f.sodium_n_24h,
+    f.sodium_first_time_24h_hour,
+    f.sodium_last_time_24h_hour,
     f.sodium_delta_24h,
     f.chloride_first_24h,
     f.potassium_first_24h,
@@ -675,6 +686,18 @@ SELECT
     o.sodium_measured_24_72h_flag,
     o.full_followup_72h_flag,
     o.iah_24_72h_flag,
+    CASE
+        WHEN o.first_iah_time_24_72h IS NOT NULL
+        THEN EXTRACT(EPOCH FROM (o.first_iah_time_24_72h - c.intime))/3600.0
+        ELSE NULL
+    END AS first_iah_time_24_72h_hour,
+    CASE
+        WHEN o.first_iah_time_24_72h IS NOT NULL
+         AND f.sodium_last_time_24h_hour IS NOT NULL
+        THEN EXTRACT(EPOCH FROM (o.first_iah_time_24_72h - c.intime))/3600.0
+             - f.sodium_last_time_24h_hour
+        ELSE NULL
+    END AS prediction_to_iah_hours,
 
     ts.approx_start,
     ts.approx_end,
@@ -690,6 +713,7 @@ LEFT JOIN bdmcc.mimic_ss_iah_time_split ts
   ON s.stay_id = ts.stay_id
 WHERE s.septic_shock_24h_flag = 1
   AND s.baseline_sodium IS NOT NULL
+  AND f.sodium_last_24h IS NOT NULL
   AND COALESCE(s.baseline_hypernatremia_24h_flag, 0) = 0
   AND COALESCE(o.sodium_measured_24_72h_flag,0) = 1
   AND COALESCE(ts.time_split,'exclude_ambiguous') <> 'exclude_ambiguous';
