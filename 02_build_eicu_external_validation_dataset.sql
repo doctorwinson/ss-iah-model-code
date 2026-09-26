@@ -17,7 +17,7 @@
 
    Important assumptions
      * eICU times are offsets in minutes from ICU admission. Negative offsets can occur.
-     * This script uses pre-ICU fuzz = 360 min for infection / baseline labs.
+     * Infection evidence may precede ICU admission by up to 360 min; labs use 0-1440 min.
      * infection proxy is pragmatic: antibiotic + (micro/culture OR infection-coded diagnosis).
      * microbiology coverage is limited across hospitals; inspect row counts locally.
      * vasopressor / diuretic / CRRT dictionaries should be QC'd locally before freezing.
@@ -81,7 +81,8 @@ SELECT
     hospitalid,
     age_num AS age,
     gender,
-    CASE WHEN LOWER(gender) = 'male' THEN 1 ELSE 0 END AS sex_male,
+    CASE WHEN LOWER(gender) = 'male' THEN 1
+         WHEN LOWER(gender) = 'female' THEN 0 ELSE NULL END AS sex_male,
     ethnicity,
     hospitaladmitoffset,
     hospitaldischargeoffset,
@@ -208,6 +209,8 @@ WITH raw AS (
         i.patientunitstayid,
         l.labid,
         l.labResultOffset,
+        l.labResultRevisedOffset,
+        CASE WHEN l.labResultRevisedOffset <= 1440 THEN 1 ELSE 0 END AS available_by_landmark,
         l.labResult,
         CASE
             WHEN LOWER(l.labName) = 'sodium' THEN 'sodium'
@@ -229,16 +232,17 @@ WITH raw AS (
       ON i.patientunitstayid = l.patientunitstayid
     WHERE l.labResultOffset BETWEEN 0 AND 1440
       AND l.labResult IS NOT NULL
+      AND l.labResult >= 0
 )
 SELECT
     *,
     ROW_NUMBER() OVER (
         PARTITION BY patientunitstayid, analyte
-        ORDER BY labResultOffset, labid
+        ORDER BY available_by_landmark DESC, labResultOffset, labid
     ) AS rn_first,
     ROW_NUMBER() OVER (
         PARTITION BY patientunitstayid, analyte
-        ORDER BY labResultOffset DESC, labid DESC
+        ORDER BY available_by_landmark DESC, labResultOffset DESC, labid DESC
     ) AS rn_last
 FROM raw
 WHERE analyte IS NOT NULL;
@@ -273,6 +277,7 @@ SELECT
 
     COUNT(*) FILTER (WHERE analyte = 'sodium') AS sodium_n_24h
 FROM bdmcc.eicu_ss_iah_lab24_long
+WHERE available_by_landmark = 1
 GROUP BY patientunitstayid;
 
 -- A separate delta view avoids ALTER COLUMN UPDATE complexity with materialized views.
@@ -299,12 +304,12 @@ DROP MATERIALIZED VIEW IF EXISTS bdmcc.eicu_ss_iah_vitals_24h CASCADE;
 CREATE MATERIALIZED VIEW bdmcc.eicu_ss_iah_vitals_24h AS
 SELECT
     i.patientunitstayid,
-    MIN(v.systemicMean) AS map_min_24h,
-    AVG(v.systemicMean) AS map_mean_24h,
-    MAX(v.heartRate)    AS heart_rate_max_24h,
-    AVG(v.respiration)  AS resp_rate_mean_24h,
-    MAX(v.temperature)  AS temp_max_24h,
-    MIN(v.saO2)         AS spo2_min_24h
+    MIN(v.systemicMean) FILTER (WHERE v.systemicMean > 0) AS map_min_24h,
+    AVG(v.systemicMean) FILTER (WHERE v.systemicMean > 0) AS map_mean_24h,
+    MAX(v.heartRate) FILTER (WHERE v.heartRate > 0) AS heart_rate_max_24h,
+    AVG(v.respiration) FILTER (WHERE v.respiration > 0) AS resp_rate_mean_24h,
+    MAX(v.temperature) FILTER (WHERE v.temperature > 0) AS temp_max_24h,
+    MIN(v.saO2) FILTER (WHERE v.saO2 > 0 AND v.saO2 <= 100) AS spo2_min_24h
 FROM bdmcc.eicu_ss_iah_index_icu i
 JOIN vitalperiodic v
   ON i.patientunitstayid = v.patientunitstayid
@@ -328,6 +333,12 @@ FROM bdmcc.eicu_ss_iah_index_icu i
 JOIN infusiondrug d
   ON i.patientunitstayid = d.patientunitstayid
 WHERE d.infusionOffset BETWEEN 0 AND 1440
+  -- A stopped (zero-rate) record is not evidence of active vasopressor support.
+  AND CASE WHEN TRIM(d.drugRate) ~ '^[+]?[0-9]*[.]?[0-9]+$'
+           THEN TRIM(d.drugRate)::numeric > 0
+           WHEN TRIM(d.infusionRate) ~ '^[+]?[0-9]*[.]?[0-9]+$'
+           THEN TRIM(d.infusionRate)::numeric > 0
+           ELSE FALSE END
   AND (
         LOWER(d.drugName) LIKE '%norepinephrine%'
      OR LOWER(d.drugName) LIKE '%levophed%'
@@ -335,7 +346,6 @@ WHERE d.infusionOffset BETWEEN 0 AND 1440
      OR LOWER(d.drugName) LIKE '%phenylephrine%'
      OR LOWER(d.drugName) LIKE '%vasopressin%'
      OR LOWER(d.drugName) LIKE '%dopamine%'
-     OR LOWER(d.drugName) LIKE '%dobutamine%'
   )
 GROUP BY i.patientunitstayid;
 
@@ -351,19 +361,20 @@ SELECT DISTINCT
     i.patientunitstayid,
     1 AS crrt_any_24h
 FROM bdmcc.eicu_ss_iah_index_icu i
-LEFT JOIN treatment t
-  ON i.patientunitstayid = t.patientunitstayid
- AND t.treatmentOffset BETWEEN 0 AND 1440
-LEFT JOIN intakeoutput io
-  ON i.patientunitstayid = io.patientunitstayid
- AND io.intakeOutputOffset BETWEEN 0 AND 1440
-WHERE (
+WHERE EXISTS (
+    SELECT 1 FROM treatment t WHERE t.patientunitstayid = i.patientunitstayid
+    AND t.treatmentOffset BETWEEN 0 AND 1440 AND (
         LOWER(COALESCE(t.treatmentString,'')) LIKE '%crrt%'
      OR LOWER(COALESCE(t.treatmentString,'')) LIKE '%cvvh%'
      OR LOWER(COALESCE(t.treatmentString,'')) LIKE '%cvvhd%'
      OR LOWER(COALESCE(t.treatmentString,'')) LIKE '%dialysis%'
-     OR LOWER(COALESCE(io.cellPath,'')) LIKE '%dialysis%'
+    )
+) OR EXISTS (
+    SELECT 1 FROM intakeoutput io WHERE io.patientunitstayid = i.patientunitstayid
+    AND io.intakeOutputOffset BETWEEN 0 AND 1440 AND (
+        LOWER(COALESCE(io.cellPath,'')) LIKE '%dialysis%'
      OR LOWER(COALESCE(io.cellLabel,'')) LIKE '%dialysis%'
+    )
 );
 
 DROP MATERIALIZED VIEW IF EXISTS bdmcc.eicu_ss_iah_diuretic_24h CASCADE;
@@ -401,8 +412,8 @@ CREATE INDEX IF NOT EXISTS idx_eicu_ss_iah_diuretic_24h_stay
 --   1) apacheApsVar.urine when non-negative
 --   2) otherwise recover from summed urine rows in intakeoutput
 -- Net fluid balance:
---   use max cumulative intakeTotal within 0-24 h minus harmonized urine output;
---   if that is unavailable, fall back to a non-sentinel max netTotal.
+--   sum the recorded mL intake increments within 0-24 h minus urine output.
+--   Cumulative daily totals may reset and must not be maximized or summed.
 -- -----------------------------------------------------------------------------
 DROP MATERIALIZED VIEW IF EXISTS bdmcc.eicu_ss_iah_support_24h CASCADE;
 CREATE MATERIALIZED VIEW bdmcc.eicu_ss_iah_support_24h AS
@@ -426,13 +437,10 @@ WITH urine_io AS (
 io_agg AS (
     SELECT
         io.patientunitstayid,
-        MAX(io.intakeTotal) AS intake_total_24h,
-        MAX(
-            CASE
-                WHEN io.netTotal IS NOT NULL AND io.netTotal <> -1 THEN io.netTotal
-                ELSE NULL
-            END
-        ) AS net_total_24h
+        SUM(io.cellValueNumeric) FILTER (
+            WHERE LOWER(TRIM(split_part(io.cellPath,'|',4))) = 'intake (ml)'
+            AND io.cellValueNumeric >= 0
+        ) AS intake_total_24h
     FROM intakeoutput io
     WHERE io.intakeOutputOffset BETWEEN 0 AND 1440
     GROUP BY io.patientunitstayid
@@ -441,17 +449,17 @@ support_base AS (
     SELECT
         i.patientunitstayid,
         CASE
-            WHEN COALESCE(p.day1meds, p.meds, -1) = 1 THEN NULL
-            WHEN COALESCE(p.day1eyes, p.eyes) IS NULL
-              OR COALESCE(p.day1motor, p.motor) IS NULL
-              OR COALESCE(p.day1verbal, p.verbal) IS NULL
+            WHEN COALESCE(NULLIF(p.day1meds,-1), NULLIF(p.meds,-1), -1) = 1 THEN NULL
+            WHEN COALESCE(NULLIF(p.day1eyes,-1), NULLIF(p.eyes,-1)) NOT BETWEEN 1 AND 4
+              OR COALESCE(NULLIF(p.day1motor,-1), NULLIF(p.motor,-1)) NOT BETWEEN 1 AND 6
+              OR COALESCE(NULLIF(p.day1verbal,-1), NULLIF(p.verbal,-1)) NOT BETWEEN 1 AND 5
             THEN NULL
-            ELSE COALESCE(p.day1eyes, p.eyes)
-               + COALESCE(p.day1motor, p.motor)
-               + COALESCE(p.day1verbal, p.verbal)
+            ELSE COALESCE(NULLIF(p.day1eyes,-1), NULLIF(p.eyes,-1))
+               + COALESCE(NULLIF(p.day1motor,-1), NULLIF(p.motor,-1))
+               + COALESCE(NULLIF(p.day1verbal,-1), NULLIF(p.verbal,-1))
         END AS gcs_min_24h,
         CASE
-            WHEN COALESCE(p.oOBIntubDay1, a.intubated, 0) = 1 THEN 1
+            WHEN COALESCE(NULLIF(p.oOBIntubDay1,-1), NULLIF(a.intubated,-1), 0) = 1 THEN 1
             ELSE 0
         END AS mechanical_ventilation_24h,
         CASE
@@ -459,8 +467,7 @@ support_base AS (
             WHEN u.urine_output_io_24h IS NOT NULL THEN u.urine_output_io_24h
             ELSE NULL
         END AS urine_output_24h,
-        ioa.intake_total_24h,
-        ioa.net_total_24h
+        ioa.intake_total_24h
     FROM bdmcc.eicu_ss_iah_index_icu i
     LEFT JOIN apachepredvar p
       ON i.patientunitstayid = p.patientunitstayid
@@ -479,7 +486,7 @@ SELECT
     CASE
         WHEN s.intake_total_24h IS NOT NULL AND s.urine_output_24h IS NOT NULL
         THEN s.intake_total_24h - s.urine_output_24h
-        ELSE s.net_total_24h
+        ELSE NULL
     END AS net_fluid_balance_24h
 FROM support_base s;
 
@@ -497,20 +504,20 @@ CREATE MATERIALIZED VIEW bdmcc.eicu_ss_iah_sofa_24h AS
 WITH ap AS (
     SELECT
         i.patientunitstayid,
-        a.meanBp,
+        CASE WHEN a.meanBp > 0 THEN a.meanBp END AS meanBp,
         COALESCE(
             sup.urine_output_24h,
             CASE WHEN a.urine >= 0 THEN a.urine ELSE NULL END
         ) AS urine_output_24h_for_sofa,
-        a.creatinine AS apache_creatinine,
-        a.bilirubin AS apache_bilirubin,
-        COALESCE(p.day1eyes, p.eyes) AS eyes,
-        COALESCE(p.day1motor, p.motor) AS motor,
-        COALESCE(p.day1verbal, p.verbal) AS verbal,
-        COALESCE(p.day1meds, p.meds) AS meds_flag,
-        COALESCE(p.day1pao2, p.pao2) AS pao2,
-        COALESCE(p.day1fio2, p.fio2, a.fio2) AS fio2,
-        COALESCE(p.oOBVentDay1, p.ventDay1, a.vent, a.intubated, 0) AS vent_day1
+        NULLIF(a.creatinine,-1) AS apache_creatinine,
+        NULLIF(a.bilirubin,-1) AS apache_bilirubin,
+        COALESCE(NULLIF(p.day1eyes,-1), NULLIF(p.eyes,-1)) AS eyes,
+        COALESCE(NULLIF(p.day1motor,-1), NULLIF(p.motor,-1)) AS motor,
+        COALESCE(NULLIF(p.day1verbal,-1), NULLIF(p.verbal,-1)) AS verbal,
+        COALESCE(NULLIF(p.day1meds,-1), NULLIF(p.meds,-1)) AS meds_flag,
+        COALESCE(NULLIF(p.day1pao2,-1), NULLIF(p.pao2,-1)) AS pao2,
+        COALESCE(NULLIF(p.day1fio2,-1), NULLIF(p.fio2,-1), NULLIF(a.fio2,-1)) AS fio2,
+        COALESCE(NULLIF(p.oOBVentDay1,-1), NULLIF(p.ventDay1,-1), NULLIF(a.vent,-1), NULLIF(a.intubated,-1), 0) AS vent_day1
     FROM bdmcc.eicu_ss_iah_index_icu i
     LEFT JOIN apacheapsvar a
       ON i.patientunitstayid = a.patientunitstayid
@@ -524,7 +531,7 @@ scorecomp AS (
         i.patientunitstayid,
 
         CASE
-            WHEN ap.pao2 IS NOT NULL
+            WHEN ap.pao2 > 0
              AND ap.fio2 IS NOT NULL
              AND (CASE WHEN ap.fio2 > 1 THEN ap.fio2/100.0 ELSE ap.fio2 END) > 0
             THEN
@@ -568,6 +575,8 @@ scorecomp AS (
         CASE
             WHEN COALESCE(ap.meds_flag,0) = 1 THEN NULL
             WHEN ap.eyes IS NULL OR ap.motor IS NULL OR ap.verbal IS NULL THEN NULL
+            WHEN ap.eyes NOT BETWEEN 1 AND 4 OR ap.motor NOT BETWEEN 1 AND 6
+              OR ap.verbal NOT BETWEEN 1 AND 5 THEN NULL
             ELSE
                 CASE
                     WHEN (ap.eyes + ap.motor + ap.verbal) < 6  THEN 4
@@ -646,7 +655,10 @@ SELECT
     COALESCE(v.vasopressor_shock_flag,0) AS vasopressor_shock_flag,
 
     l.sodium_first_24h AS baseline_sodium,
-    CASE WHEN l.sodium_max_24h > 145 THEN 1 ELSE 0 END AS baseline_hypernatremia_24h_flag,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM bdmcc.eicu_ss_iah_lab24_long bl
+        WHERE bl.patientunitstayid=i.patientunitstayid AND bl.analyte='sodium' AND bl.labResult>145
+    ) THEN 1 ELSE 0 END AS baseline_hypernatremia_24h_flag,
     l.lactate_first_24h,
     l.lactate_max_24h,
     CASE WHEN COALESCE(l.lactate_max_24h, l.lactate_first_24h) > 2.0 THEN 1 ELSE 0 END AS lactate_gt2_flag,
@@ -688,6 +700,8 @@ WITH sodium_followup AS (
       AND l.labResult IS NOT NULL
       AND l.labResultOffset > 1440
       AND l.labResultOffset <= 4320
+      AND l.labResultOffset <= i.unitdischargeoffset
+      AND l.labResult > 0
 ),
 agg AS (
     SELECT

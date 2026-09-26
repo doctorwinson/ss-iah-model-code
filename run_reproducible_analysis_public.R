@@ -79,6 +79,7 @@ archive_root <- if (
 } else {
   standalone_root
 }
+archive_root <- Sys.getenv("SSIAH_OUTPUT_DIR", unset = archive_root)
 
 data_dir <- Sys.getenv(
   "SSIAH_DATA_DIR",
@@ -98,12 +99,7 @@ dir.create(svg_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(pdf_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(supp_dir, recursive = TRUE, showWarnings = FALSE)
 
-invisible(unlink(file.path(table_dir, "*.csv")))
-invisible(unlink(file.path(png_dir, "*.png")))
-invisible(unlink(file.path(tiff_dir, "*.tiff")))
-invisible(unlink(file.path(svg_dir, "*.svg")))
-invisible(unlink(file.path(pdf_dir, "*.pdf")))
-invisible(unlink(file.path(supp_dir, "*.csv")))
+# Keep previous files; only named outputs from this run are replaced.
 
 message("Archive root: ", archive_root)
 message("Private data folder: ", normalizePath(data_dir, winslash = "/", mustWork = FALSE))
@@ -118,7 +114,11 @@ read_private_csv <- function(filename, required = TRUE, fallback_dirs = characte
     message("Optional CSV not found; skipping: ", paste(candidates, collapse = " OR "))
     return(NULL)
   }
-  readr::read_csv(path, show_col_types = FALSE)
+  headers <- names(readr::read_csv(path, n_max = 0, show_col_types = FALSE))
+  ids <- intersect(c("person_id", "encounter_id", "icu_stay_id"), headers)
+  id_types <- setNames(lapply(ids, function(x) col_character()), ids)
+  specification <- do.call(cols, c(id_types, list(.default = col_guess())))
+  readr::read_csv(path, show_col_types = FALSE, col_types = specification)
 }
 
 cohort_palette <- c(
@@ -149,6 +149,7 @@ theme_submission_figure <- function(base_size = 8) {
       legend.key.height = grid::unit(7, "pt"),
       strip.background = element_blank(),
       strip.text = element_text(size = base_size - 0.2, face = "bold"),
+      panel.spacing.x = grid::unit(18, "pt"),
       panel.grid = element_blank(),
       plot.margin = margin(6, 6, 6, 6)
     )
@@ -189,14 +190,22 @@ show_table <- function(table_object, table_title) {
 clip_prob <- function(x) pmin(pmax(x, 1e-6), 1 - 1e-6)
 
 calc_auprc <- function(obs, prob) {
+  if (length(obs) != length(prob) || anyNA(obs) || any(!is.finite(prob)) ||
+      any(!obs %in% c(0, 1))) stop("Invalid observations or probabilities")
+  if (sum(obs) == 0) return(NA_real_)
+  # Average precision at distinct thresholds; ties enter the risk set together.
   ord <- order(prob, decreasing = TRUE)
   y <- obs[ord]
-  tp <- cumsum(y)
-  fp <- cumsum(1 - y)
-  precision <- tp / pmax(tp + fp, 1)
+  ends <- cumsum(rle(prob[ord])$lengths)
+  tp <- cumsum(y)[ends]
+  precision <- tp / ends
   recall <- tp / sum(y)
   recall_prev <- c(0, recall[-length(recall)])
   sum((recall - recall_prev) * precision)
+}
+
+risk_roc <- function(obs, prob, ...) {
+  pROC::roc(obs, prob, levels = c(0, 1), direction = "<", quiet = TRUE, ...)
 }
 
 calc_calibration <- function(obs, prob) {
@@ -207,7 +216,7 @@ calc_calibration <- function(obs, prob) {
   intercept_est <- unname(coef(intercept_fit)[1])
   intercept_se <- unname(coef(summary(intercept_fit))[1, 2])
   slope_est <- unname(coef(slope_fit)[2])
-  slope_se <- unname(coef(summary(slope_fit))[2, 2])
+  slope_se <- if (nrow(coef(summary(slope_fit))) >= 2) unname(coef(summary(slope_fit))[2, 2]) else NA_real_
   tibble(
     calibration_intercept = intercept_est,
     calibration_intercept_low = intercept_est - 1.96 * intercept_se,
@@ -250,7 +259,7 @@ cluster_bootstrap_ci <- function(df, obs_col, prob_col, cluster_col, fn, n_boot 
 }
 
 summarise_predictions <- function(obs, prob, model, cohort) {
-  roc_obj <- pROC::roc(obs, prob, quiet = TRUE)
+  roc_obj <- risk_roc(obs, prob)
   roc_ci <- as.numeric(pROC::ci.auc(roc_obj))
   auprc <- calc_auprc(obs, prob)
   auprc_ci <- bootstrap_ci(obs, prob, calc_auprc, seed = 20260430 + nchar(model) + nchar(cohort))
@@ -300,6 +309,50 @@ threshold_metrics <- function(obs, prob, cohort, thresholds = c(0.05, 0.10, 0.15
   }))
 }
 
+sodium_threshold_comparison <- function(df, coefficients, fixed_cutoffs = 140:145,
+                                       risk_cutoffs = c(0.05, 0.10, 0.15, 0.20)) {
+  # Descriptive cutoffs only: do not optimize them against evaluation outcomes.
+  intercept <- unname(coefficients[1])
+  slope <- unname(coefficients[2])
+  stopifnot(is.finite(intercept), is.finite(slope), slope > 0,
+            all(is.finite(df$sodium_last_24h)), all(df$observed %in% c(0, 1)))
+  expected <- plogis(intercept + slope * df$sodium_last_24h)
+  stopifnot(max(abs(expected - df$predicted_probability)) < 1e-12)
+  alert_counts <- function(cutoff) {
+    alert <- df$sodium_last_24h >= cutoff
+    tp <- sum(alert & df$observed == 1)
+    fp <- sum(alert & df$observed == 0)
+    tn <- sum(!alert & df$observed == 0)
+    fn <- sum(!alert & df$observed == 1)
+    ratio <- function(a, b) if (b > 0) a / b else NA_real_
+    tibble(n = nrow(df), events = sum(df$observed), tp = tp, fp = fp, tn = tn, fn = fn,
+           sensitivity = ratio(tp, tp + fn), specificity = ratio(tn, tn + fp),
+           ppv = ratio(tp, tp + fp), npv = ratio(tn, tn + fn),
+           alerts_n = tp + fp, alerts_per_100 = 100 * mean(alert),
+           events_captured_n = tp)
+  }
+  fixed <- bind_rows(lapply(fixed_cutoffs, function(cutoff) {
+    bind_cols(tibble(sodium_cutoff_mmol_l = cutoff, comparison = ">=",
+                     corresponding_original_model_risk = plogis(intercept + slope * cutoff)),
+              alert_counts(cutoff))
+  }))
+  mapping <- bind_rows(lapply(risk_cutoffs, function(risk) {
+    cutoff <- (qlogis(risk) - intercept) / slope
+    discordant <- sum((df$predicted_probability >= risk) != (df$sodium_last_24h >= cutoff))
+    stopifnot(discordant == 0L)
+    bind_cols(tibble(risk_threshold = risk, equivalent_sodium_cutoff_mmol_l = cutoff,
+                     discordant_alerts_n = discordant), alert_counts(cutoff))
+  }))
+  ranking <- tibble(n = nrow(df), events = sum(df$observed),
+                    raw_sodium_auroc = as.numeric(pROC::auc(risk_roc(df$observed, df$sodium_last_24h))),
+                    model_auroc = as.numeric(pROC::auc(risk_roc(df$observed, df$predicted_probability))),
+                    raw_sodium_ap = calc_auprc(df$observed, df$sodium_last_24h),
+                    model_ap = calc_auprc(df$observed, df$predicted_probability))
+  stopifnot(abs(ranking$raw_sodium_auroc - ranking$model_auroc) < 1e-12,
+            abs(ranking$raw_sodium_ap - ranking$model_ap) < 1e-12)
+  list(fixed = fixed, mapping = mapping, ranking = ranking)
+}
+
 make_dca_df <- function(obs, prob, cohort_label, thresholds = seq(0.01, 0.30, by = 0.01)) {
   n <- length(obs)
   prevalence <- mean(obs)
@@ -319,9 +372,11 @@ make_dca_df <- function(obs, prob, cohort_label, thresholds = seq(0.01, 0.30, by
 }
 
 make_calibration_bins <- function(obs, prob, n_bins = 10) {
+  breaks <- unique(as.numeric(quantile(prob, seq(0, 1, length.out = n_bins + 1))))
+  groups <- if (length(breaks) < 2) rep(1L, length(prob)) else
+    cut(prob, breaks = breaks, include.lowest = TRUE, labels = FALSE)
   tibble(observed = obs, predicted = prob) %>%
-    arrange(predicted) %>%
-    mutate(bin = ntile(predicted, n_bins)) %>%
+    mutate(bin = groups) %>%
     group_by(bin) %>%
     summarise(
       n = n(),
@@ -419,6 +474,19 @@ add_sodium_tracking <- function(df) {
 mimic <- add_sodium_tracking(mimic)
 eicu <- add_sodium_tracking(eicu)
 
+validate_cohort <- function(df, label) {
+  if (anyNA(df$icu_stay_id) || anyDuplicated(df$icu_stay_id)) stop(label, ": duplicate or missing ICU identifiers")
+  if (anyNA(df[[outcome_var]]) || any(!df[[outcome_var]] %in% c(0, 1))) stop(label, ": invalid outcome")
+  if (anyNA(df$sodium_last_24h) || any(df$sodium_last_24h <= 0 | df$sodium_last_24h > 145)) stop(label, ": invalid baseline sodium")
+  if (anyNA(df$sodium_last_time_24h_hour) || any(df$sodium_last_time_24h_hour < 0 | df$sodium_last_time_24h_hour > 24)) stop(label, ": predictor outside landmark")
+  event <- df[[outcome_var]] == 1
+  if (anyNA(df$first_iah_time_24_72h_hour[event]) || any(df$first_iah_time_24_72h_hour[event] <= 24 | df$first_iah_time_24_72h_hour[event] > 72)) stop(label, ": event outside outcome window")
+}
+validate_cohort(mimic, "MIMIC")
+validate_cohort(eicu, "eICU")
+if (anyDuplicated(mimic$person_id)) stop("MIMIC patients must be unique across temporal cohorts")
+if (anyNA(mimic$time_split) || any(!mimic$time_split %in% c("train", "internal_temporal_val", "out_of_time_val"))) stop("Unrecognized MIMIC temporal split")
+
 train <- mimic %>% filter(time_split == "train")
 internal <- mimic %>% filter(time_split == "internal_temporal_val")
 oot <- mimic %>% filter(time_split == "out_of_time_val")
@@ -476,25 +544,40 @@ first_last_sodium_fit <- glm(
   family = binomial()
 )
 
-expanded_lasso_fit <- cv.glmnet(
-  x = as.matrix(train_all[model_vars]),
-  y = train_all[[outcome_var]],
-  family = "binomial",
-  alpha = 1,
-  nfolds = 5,
-  standardize = TRUE,
-  type.measure = "auc"
-)
-
-non_sodium_fit <- cv.glmnet(
-  x = as.matrix(train_non_sodium[non_sodium_vars]),
-  y = train_non_sodium[[outcome_var]],
-  family = "binomial",
-  alpha = 1,
-  nfolds = 5,
-  standardize = TRUE,
-  type.measure = "auc"
-)
+fit_fold_local_lasso <- function(df, vars, seed = 20260926) {
+  set.seed(seed)
+  folds <- integer(nrow(df))
+  for (value in c(0, 1)) {
+    idx <- which(df[[outcome_var]] == value)
+    folds[idx] <- sample(rep(1:5, length.out = length(idx)))
+  }
+  lambda <- 10 ^ seq(0, -4, length.out = 100)
+  fold_auc <- matrix(NA_real_, nrow = 5, ncol = length(lambda))
+  for (k in 1:5) {
+    analysis <- df[folds != k, , drop = FALSE]
+    assessment <- df[folds == k, , drop = FALSE]
+    medians <- sapply(analysis[vars], median, na.rm = TRUE)
+    if (any(!is.finite(medians))) stop("All-missing predictor in a CV analysis fold")
+    x <- as.matrix(impute_medians(analysis, vars, medians)[vars])
+    x_val <- as.matrix(impute_medians(assessment, vars, medians)[vars])
+    fit <- glmnet(x, analysis[[outcome_var]], family = "binomial", alpha = 1,
+                  standardize = TRUE, lambda = lambda)
+    pred <- predict(fit, newx = x_val, s = lambda, type = "response")
+    fold_auc[k, ] <- apply(pred, 2, function(p) as.numeric(pROC::auc(risk_roc(assessment[[outcome_var]], p))))
+  }
+  means <- colMeans(fold_auc)
+  se <- apply(fold_auc, 2, sd) / sqrt(5)
+  best <- which.max(means)
+  selected <- which(means >= means[best] - se[best])[1]
+  medians <- sapply(df[vars], median, na.rm = TRUE)
+  fit <- glmnet(as.matrix(impute_medians(df, vars, medians)[vars]), df[[outcome_var]],
+                family = "binomial", alpha = 1, standardize = TRUE, lambda = lambda)
+  list(fit = fit, lambda = lambda[selected], fold_id = folds,
+       cv = tibble(lambda = lambda, mean_auc = means, se_auc = se))
+}
+expanded_lasso_fit <- fit_fold_local_lasso(train, model_vars)
+non_sodium_fit <- fit_fold_local_lasso(train, non_sodium_vars)
+write_csv(expanded_lasso_fit$cv, file.path(supp_dir, "supp_lasso_fold_local_cv.csv"))
 
 predict_sodium <- function(df) {
   df_i <- impute_medians(df, sodium_vars, train_medians_sodium)
@@ -523,12 +606,12 @@ predict_first_last_sodium <- function(df) {
 
 predict_lasso <- function(df) {
   df_i <- impute_medians(df, model_vars, train_medians_all)
-  as.numeric(predict(expanded_lasso_fit, newx = as.matrix(df_i[model_vars]), s = "lambda.1se", type = "response"))
+  as.numeric(predict(expanded_lasso_fit$fit, newx = as.matrix(df_i[model_vars]), s = expanded_lasso_fit$lambda, type = "response"))
 }
 
 predict_non_sodium <- function(df) {
   df_i <- impute_medians(df, non_sodium_vars, train_medians_non_sodium)
-  as.numeric(predict(non_sodium_fit, newx = as.matrix(df_i[non_sodium_vars]), s = "lambda.1se", type = "response"))
+  as.numeric(predict(non_sodium_fit$fit, newx = as.matrix(df_i[non_sodium_vars]), s = non_sodium_fit$lambda, type = "response"))
 }
 
 cohorts <- list(
@@ -620,8 +703,8 @@ cohort_order <- c(
 )
 cohort_short_labels <- c(
   "MIMIC temporal model-selection" = "MIMIC model-selection",
-  "MIMIC out-of-time validation" = "MIMIC out-of-time",
-  "eICU external validation" = "eICU external"
+  "MIMIC out-of-time validation" = "Later MIMIC evaluation",
+  "eICU external validation" = "eICU cross-database evaluation"
 )
 
 table2 <- locked_performance_table %>%
@@ -641,13 +724,28 @@ table2 <- locked_performance_table %>%
     `Calibration slope (95% CI)` = sprintf("%.3f (%.3f-%.3f)", calibration_slope, calibration_slope_low, calibration_slope_high)
   )
 write_csv(table2, file.path(table_dir, "table2_final_model_performance.csv"))
-show_table(table2, "Table 2. Performance of the locked refitted last-sodium model in independent validation cohorts.")
+show_table(table2, "Table 2. Performance of the refitted last-sodium model in temporal and cross-database evaluation.")
 threshold_table <- bind_rows(lapply(split(primary_pred, primary_pred$cohort), function(df) {
   threshold_metrics(df$observed, df$predicted_probability, unique(df$cohort))
 })) %>%
   mutate(cohort = factor(cohort, levels = cohort_order)) %>%
   arrange(cohort, threshold)
 write_csv(threshold_table, file.path(supp_dir, "supp_table8_clinical_threshold_metrics.csv"))
+
+# The probability model preserves sodium ranking. These tables describe its
+# relationship to simple sodium alerts, not an incremental-value hypothesis test.
+sodium_comparisons <- lapply(split(primary_pred, primary_pred$cohort), function(df) {
+  sodium_threshold_comparison(df, coef(locked_last_sodium_fit))
+})
+fixed_sodium_table <- bind_rows(lapply(sodium_comparisons, `[[`, "fixed"), .id = "cohort")
+risk_to_sodium_table <- bind_rows(lapply(sodium_comparisons, `[[`, "mapping"), .id = "cohort")
+sodium_ranking_table <- bind_rows(lapply(sodium_comparisons, `[[`, "ranking"), .id = "cohort")
+write_csv(fixed_sodium_table, file.path(supp_dir, "supp_table22_fixed_sodium_thresholds.csv"))
+write_csv(risk_to_sodium_table, file.path(supp_dir, "supp_table23_probability_to_sodium_thresholds.csv"))
+write_csv(sodium_ranking_table, file.path(supp_dir, "supp_table24_raw_sodium_ranking_equivalence.csv"))
+show_table(fixed_sodium_table, "Fixed last-sodium cutoffs (descriptive, not treatment thresholds)")
+show_table(risk_to_sodium_table, "Exact probability-to-sodium cutoff mapping")
+show_table(sodium_ranking_table, "Raw sodium and logistic model ranking equivalence")
 
 sodium_availability <- bind_rows(lapply(list(
   `MIMIC train` = train,
@@ -734,21 +832,21 @@ if (nrow(eicu_primary_pred) > 0 && length(unique(eicu_primary_pred$hospital_id))
   eicu_cluster_bootstrap <- tibble(
     metric = c("AUROC", "AUPRC", "Brier score", "Calibration intercept", "Calibration slope"),
     estimate = c(
-      as.numeric(pROC::auc(pROC::roc(eicu_primary_pred$observed, eicu_primary_pred$predicted_probability, quiet = TRUE))),
+      as.numeric(pROC::auc(risk_roc(eicu_primary_pred$observed, eicu_primary_pred$predicted_probability))),
       calc_auprc(eicu_primary_pred$observed, eicu_primary_pred$predicted_probability),
       mean((eicu_primary_pred$predicted_probability - eicu_primary_pred$observed) ^ 2),
       calc_calibration(eicu_primary_pred$observed, eicu_primary_pred$predicted_probability)$calibration_intercept,
       calc_calibration(eicu_primary_pred$observed, eicu_primary_pred$predicted_probability)$calibration_slope
     ),
     cluster_bootstrap_low = c(
-      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) as.numeric(pROC::auc(pROC::roc(y, p, quiet = TRUE))), seed = 2026071601)[1],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) as.numeric(pROC::auc(risk_roc(y, p))), seed = 2026071601)[1],
       cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", calc_auprc, seed = 2026071602)[1],
       cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) mean((p - y) ^ 2), seed = 2026071603)[1],
       cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) calc_calibration(y, p)$calibration_intercept, seed = 2026071604)[1],
       cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) calc_calibration(y, p)$calibration_slope, seed = 2026071605)[1]
     ),
     cluster_bootstrap_high = c(
-      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) as.numeric(pROC::auc(pROC::roc(y, p, quiet = TRUE))), seed = 2026071601)[2],
+      cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) as.numeric(pROC::auc(risk_roc(y, p))), seed = 2026071601)[2],
       cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", calc_auprc, seed = 2026071602)[2],
       cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) mean((p - y) ^ 2), seed = 2026071603)[2],
       cluster_bootstrap_ci(eicu_primary_pred, "observed", "predicted_probability", "hospital_id", function(y, p) calc_calibration(y, p)$calibration_intercept, seed = 2026071604)[2],
@@ -853,7 +951,7 @@ table1 <- bind_rows(
   make_table1_row("Male sex, n (%)", "sex_male", "binary"),
   make_table1_row("SOFA score within 24 h, median [IQR]", "sofa_24h", "continuous", digits = 0),
   make_table1_row("Urine output within 24 h, mL, median [IQR]", "urine_output_24h", "continuous", digits = 0),
-  make_table1_row("Net fluid balance within 24 h, mL, median [IQR]", "net_fluid_balance_24h", "continuous", digits = 0),
+  make_table1_row("Documented intake minus urine within 24 h, mL, median [IQR]", "net_fluid_balance_24h", "continuous", digits = 0),
   make_table1_row("Diuretic exposure within 24 h, n (%)", "diuretic_any_24h", "binary"),
   make_table1_row("Last sodium within 24 h, mmol/L, median [IQR]", "sodium_last_24h", "continuous", digits = 1),
   make_table1_row("Maximum sodium within 24 h, mmol/L, median [IQR]", "sodium_max_24h", "continuous", digits = 1),
@@ -931,139 +1029,14 @@ e5 <- flow_n(eicu_flow, "baseline_nonhypernatremia")
 e_ex_follow <- flow_n(eicu_flow, "excluded_no_followup_sodium_24_72h")
 e6 <- flow_n(eicu_flow, "final_external_validation_dataset")
 
-main_box_w <- 2.60
-main_box_h <- 0.62
-excl_box_w <- 2.55
-bottom_box_w <- 1.75
-bottom_box_h <- 0.60
-step_y <- 1.02
+# Export counts for the bundled fixed-coordinate Figure 1 renderer.
+# Run Figure1_cohort_flowchart/004_render_from_exports.py with this data folder.
+write_csv(mimic_flow, file.path(table_dir, "mimiciv_cohort_flow_counts.csv"))
+write_csv(eicu_flow, file.path(table_dir, "eicu_cohort_flow_counts.csv"))
 
-m_main_x <- 0
-m_excl_x <- 3.18
-e_main_x <- 7.05
-e_excl_x <- 10.23
-m_y <- -seq(0, 7) * step_y
-e_y <- -seq(0, 6) * (max(abs(m_y)) / 6)
-
-mimic_main_boxes <- tibble(
-  x = m_main_x,
-  y = m_y,
-  w = main_box_w,
-  h = main_box_h,
-  fill = c(rep("#ffffff", 7), "#eef3f7"),
-  line = c(rep("main", 7), "final"),
-  label = c(
-    flow_label("Adult first ICU stay\nICU LOS >=24 h", m0),
-    flow_label("Suspected infection\nwithin first 24 h", m1),
-    flow_label("Suspected infection +\nSOFA >=2 within first 24 h", m2),
-    flow_label("Vasopressor exposure\nwithin first 24 h", m3),
-    flow_label("Lactate >2 mmol/L\nwithin first 24 h", m4),
-    flow_label("No hypernatremia\nduring first 24 h", m5),
-    flow_label("Follow-up sodium available\n>24 to <=72 h", m6),
-    flow_label("Final MIMIC-IV analytic cohort", m7, mimic_events$events[mimic_events$step == "final_model_dataset"])
-  )
-)
-
-mimic_excl_boxes <- tibble(
-  x = m_excl_x,
-  y = (m_y[-length(m_y)] + m_y[-1]) / 2,
-  w = excl_box_w,
-  h = main_box_h,
-  label = c(
-    excluded_label("no suspected infection\nwithin first 24 h", m0 - m1),
-    excluded_label("SOFA <2 or unavailable\nwithin first 24 h", m1 - m2),
-    excluded_label("no vasopressor exposure\nwithin first 24 h", m2 - m3),
-    excluded_label("lactate <=2 mmol/L\nor unavailable", m3 - m4),
-    excluded_label("hypernatremia during\nfirst 24 h", m4 - m5),
-    excluded_label("no sodium measurement\n>24 to <=72 h", m_ex_follow),
-    excluded_label("ambiguous temporal split", m_ex_time)
-  )
-)
-
-mimic_split_boxes <- tibble(
-  x = c(m_main_x - 1.82, m_main_x, m_main_x + 1.82),
-  y = min(m_y) - 1.15,
-  w = bottom_box_w,
-  h = bottom_box_h,
-  fill = "#f7f7f7",
-  line = "split",
-  label = c(
-    flow_label("Training cohort", m_train, mimic_events$events[mimic_events$step == "train"]),
-    flow_label("Temporal model-selection\ncohort", m_internal, mimic_events$events[mimic_events$step == "internal_temporal_validation"]),
-    flow_label("Out-of-time\nvalidation", m_oot, mimic_events$events[mimic_events$step == "out_of_time_validation"])
-  )
-)
-
-eicu_main_boxes <- tibble(
-  x = e_main_x,
-  y = e_y,
-  w = main_box_w,
-  h = main_box_h,
-  fill = c(rep("#ffffff", 6), "#eef3f7"),
-  line = c(rep("main", 6), "final"),
-  label = c(
-    flow_label("Adult first ICU stay\nwithin hospitalization\nICU LOS >=24 h", e0),
-    flow_label("Infection proxy\nwithin first 24 h", e1),
-    flow_label("Infection proxy +\nSOFA proxy >=2 within first 24 h", e2),
-    flow_label("Vasopressor exposure\nwithin first 24 h", e3),
-    flow_label("Lactate >2 mmol/L\nwithin first 24 h", e4),
-    flow_label("No hypernatremia\nduring first 24 h", e5),
-    flow_label("Final eICU external\nvalidation cohort", e6, eicu_events$events)
-  )
-)
-
-eicu_excl_boxes <- tibble(
-  x = e_excl_x,
-  y = (e_y[-length(e_y)] + e_y[-1]) / 2,
-  w = excl_box_w,
-  h = main_box_h,
-  label = c(
-    excluded_label("no infection proxy\nwithin first 24 h", e0 - e1),
-    excluded_label("SOFA proxy <2\nor unavailable", e1 - e2),
-    excluded_label("no vasopressor exposure\nwithin first 24 h", e2 - e3),
-    excluded_label("lactate <=2 mmol/L\nor unavailable", e3 - e4),
-    excluded_label("hypernatremia during\nfirst 24 h", e4 - e5),
-    excluded_label("no sodium measurement\n>24 to <=72 h", e_ex_follow)
-  )
-)
-
-main_boxes <- bind_rows(mimic_main_boxes, mimic_split_boxes, eicu_main_boxes)
-excl_boxes <- bind_rows(mimic_excl_boxes, eicu_excl_boxes)
-down_arrows <- bind_rows(
-  tibble(x = m_main_x, xend = m_main_x, y = m_y[-length(m_y)] - main_box_h / 2, yend = m_y[-1] + main_box_h / 2),
-  tibble(x = e_main_x, xend = e_main_x, y = e_y[-length(e_y)] - main_box_h / 2, yend = e_y[-1] + main_box_h / 2)
-)
-side_arrows <- bind_rows(
-  tibble(x = m_main_x + main_box_w / 2, xend = m_excl_x - excl_box_w / 2, y = mimic_excl_boxes$y, yend = mimic_excl_boxes$y),
-  tibble(x = e_main_x + main_box_w / 2, xend = e_excl_x - excl_box_w / 2, y = eicu_excl_boxes$y, yend = eicu_excl_boxes$y)
-)
-branch_y <- mimic_split_boxes$y[1] + 0.55
-branch_segments <- tibble(
-  x = c(m_main_x, min(mimic_split_boxes$x), mimic_split_boxes$x),
-  xend = c(m_main_x, max(mimic_split_boxes$x), mimic_split_boxes$x),
-  y = c(min(m_y) - main_box_h / 2, branch_y, rep(branch_y, 3)),
-  yend = c(branch_y, branch_y, rep(mimic_split_boxes$y[1] + bottom_box_h / 2, 3))
-)
-
-flow_plot <- ggplot() +
-  geom_rect(data = main_boxes, aes(xmin = x - w / 2, xmax = x + w / 2, ymin = y - h / 2, ymax = y + h / 2, fill = fill, linewidth = line), color = "black") +
-  geom_rect(data = excl_boxes, aes(xmin = x - w / 2, xmax = x + w / 2, ymin = y - h / 2, ymax = y + h / 2), fill = "#f5f5f5", color = "black", linewidth = 0.35) +
-  geom_segment(data = down_arrows, aes(x = x, xend = xend, y = y, yend = yend), arrow = grid::arrow(length = grid::unit(0.10, "inches"), type = "closed"), linewidth = 0.35) +
-  geom_segment(data = side_arrows, aes(x = x, xend = xend, y = y, yend = yend), arrow = grid::arrow(length = grid::unit(0.08, "inches"), type = "closed"), linewidth = 0.30) +
-  geom_segment(data = branch_segments, aes(x = x, xend = xend, y = y, yend = yend), arrow = grid::arrow(length = grid::unit(0.08, "inches"), type = "closed"), linewidth = 0.35) +
-  geom_text(data = main_boxes, aes(x = x, y = y, label = label), size = 2.65, lineheight = 0.86) +
-  geom_text(data = excl_boxes, aes(x = x, y = y, label = label), size = 2.35, lineheight = 0.86) +
-  annotate("text", x = m_main_x, y = 0.72, label = "MIMIC-IV v3.1", fontface = "bold", size = 3.9) +
-  annotate("text", x = e_main_x, y = 0.72, label = "eICU-CRD", fontface = "bold", size = 3.9) +
-  scale_fill_identity() +
-  scale_linewidth_manual(values = c(main = 0.42, final = 0.65, split = 0.42), guide = "none") +
-  coord_cartesian(xlim = c(-2.85, 11.65), ylim = c(min(mimic_split_boxes$y) - 0.55, 1.05), clip = "off") +
-  theme_void(base_size = 11) +
-  theme(plot.background = element_rect(fill = "white", color = NA), plot.margin = margin(14, 14, 14, 14))
-save_plot(flow_plot, "figure1_cohort_flowchart", width = 12.8, height = 8.2)
 
 roc_df <- bind_rows(lapply(split(primary_pred, primary_pred$cohort), function(df) {
-  roc_obj <- pROC::roc(df$observed, df$predicted_probability, quiet = TRUE)
+  roc_obj <- risk_roc(df$observed, df$predicted_probability)
   ci <- as.numeric(pROC::ci.auc(roc_obj))
   cohort_name <- as.character(unique(df$cohort))
   tibble(
@@ -1097,11 +1070,12 @@ calibration_df <- bind_rows(lapply(split(primary_pred, primary_pred$cohort), fun
 })) %>%
   mutate(cohort = factor(cohort, levels = cohort_order))
 calibration_limit <- max(c(calibration_df$mean_predicted, calibration_df$mean_observed), na.rm = TRUE)
-calibration_limit <- min(0.45, max(0.20, ceiling(calibration_limit * 22) / 20))
+write_csv(calibration_df, file.path(supp_dir, "supp_calibration_plot_data.csv"))
+calibration_limit <- min(1, max(0.20, ceiling(calibration_limit * 22) / 20))
 calibration_plot <- ggplot(calibration_df, aes(mean_predicted, mean_observed)) +
   geom_point(size = 1.6, color = "#4477AA") +
   geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey55", linewidth = 0.35) +
-  facet_wrap(~cohort, nrow = 1) +
+  facet_wrap(~cohort, nrow = 1, labeller = as_labeller(cohort_short_labels)) +
   coord_equal(xlim = c(0, calibration_limit), ylim = c(0, calibration_limit), expand = FALSE) +
   labs(x = "Mean predicted risk", y = "Observed event rate") +
   theme_submission_figure(base_size = 8)
@@ -1126,7 +1100,7 @@ dca_summary <- dca_df %>%
 write_csv(dca_summary, file.path(supp_dir, "supp_table16_decision_curve_threshold_summary.csv"))
 dca_plot <- ggplot(dca_df, aes(threshold, net_benefit, color = strategy)) +
   geom_line(aes(linetype = strategy), linewidth = 0.55) +
-  facet_wrap(~cohort, nrow = 1) +
+  facet_wrap(~cohort, nrow = 1, labeller = as_labeller(cohort_short_labels)) +
   scale_color_manual(values = strategy_palette) +
   scale_linetype_manual(values = c("Model" = "solid", "Treat all" = "22", "Treat none" = "dotted")) +
   scale_x_continuous(breaks = seq(0, 0.30, by = 0.10), labels = scales::percent_format(accuracy = 1)) +
@@ -1156,6 +1130,30 @@ coef_df <- as.data.frame(coef(summary(locked_last_sodium_fit))) %>%
     p_value = `Pr(>|z|)`
   )
 write_csv(coef_df, file.path(supp_dir, "supp_table13_primary_last_sodium_coefficients.csv"))
+saveRDS(list(coefficients = coef(locked_last_sodium_fit),
+             predictor = sodium_last_var,
+             missing_value_policy = "Sodium required; missing values are not eligible",
+             development_n = nrow(development),
+             development_events = sum(development[[outcome_var]])),
+        file.path(supp_dir, "locked_last_sodium_model.rds"))
+write_csv(locked_performance_table, file.path(supp_dir, "supp_locked_performance_numeric.csv"))
+
+# Optimism for the fixed one-variable model, not for the historical model search.
+set.seed(20260927)
+optimism <- replicate(analysis_bootstrap_n, {
+  boot <- development_last_sodium[sample.int(nrow(development_last_sodium), replace = TRUE), ]
+  fit <- glm(iah_24_72h_flag ~ sodium_last_24h, data = boot, family = binomial())
+  p_boot <- predict(fit, newdata = boot, type = "response")
+  p_original <- predict(fit, newdata = development_last_sodium, type = "response")
+  as.numeric(pROC::auc(risk_roc(boot[[outcome_var]], p_boot))) -
+    as.numeric(pROC::auc(risk_roc(development_last_sodium[[outcome_var]], p_original)))
+})
+apparent_auc <- as.numeric(pROC::auc(risk_roc(development_last_sodium[[outcome_var]],
+                                             fitted(locked_last_sodium_fit))))
+write_csv(tibble(bootstrap_n = analysis_bootstrap_n, apparent_auc = apparent_auc,
+                 mean_optimism = mean(optimism), corrected_auc = apparent_auc - mean(optimism),
+                 scope = "Fixed last-sodium model only; excludes model-selection optimism"),
+          file.path(supp_dir, "supp_fixed_model_bootstrap_optimism.csv"))
 
 risk_curve_df <- tibble(
   sodium_last_24h = seq(
@@ -1212,10 +1210,10 @@ if (!is.null(mimic_monitor) && !is.null(eicu_monitor)) {
 
   strict_ids <- monitor_all %>%
     filter(full_followup_72h_flag == 1, daily_sodium_monitoring_flag == 1) %>%
-    select(source_db, icu_stay_id)
+    distinct(source_db, icu_stay_id)
 
   strict_primary_pred <- primary_pred %>%
-    inner_join(strict_ids, by = c("source_db", "icu_stay_id"))
+    semi_join(strict_ids, by = c("source_db", "icu_stay_id"))
 
   if (nrow(strict_primary_pred) > 0) {
     strict_performance <- bind_rows(lapply(

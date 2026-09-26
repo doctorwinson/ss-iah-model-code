@@ -16,13 +16,13 @@ generate the manuscript cohort derivation flowchart.
 
 ## Run
 
-From this folder, run:
+From the repository root, after exporting the six current input CSV files, run:
 
 ```bash
-python generate_scientific_cohort_flowchart.py --config figure1_cohort_flowchart_config_plos_compact.json --output-dir outputs
+python Figure1_cohort_flowchart/004_render_from_exports.py --data-dir 03_private_data_not_for_upload --output-dir flowchart_output
 ```
 
-The script writes PDF, SVG, 600-dpi PNG, editable PPTX, and a QC report. The
+The wrapper replaces historical template counts from current exports and prefers the global bundled renderer, with the repository copy as a portable fallback. Do not render the historical template directly for the current manuscript. It writes PDF, SVG, 600-dpi PNG, editable PPTX, and a QC report. The
 submitted TIFF figure was generated from the 600-dpi PNG and compressed with LZW.
 
 ## Notes

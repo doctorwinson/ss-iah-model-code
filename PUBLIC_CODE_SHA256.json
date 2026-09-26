@@ -1,0 +1,29 @@
+{
+  "revision": "2026-09-26",
+  "files": {
+    "CODE_AVAILABILITY_TEXT_TO_INSERT.md": "0000c5f78a9eb42278a09cd03f1a36c053d56fc41ce3daa9e4dd4fa1efb881a8",
+    "README.md": "088375c477a32c626561586cacc6536b8b30e84708bf83da09efd44530cc40bd",
+    ".gitignore": "1f8dc7751acbf6dd6ddf85c596637c3cc560506af0e3c748def396f11e807f22",
+    ".gitattributes": "01ad897b7f7731da1148b48dd53b5a677055732c83b95e72a1bcf7b8da0efaf5",
+    "005_test_analysis_functions.R": "25b998defbf150e3461bc85e2c9797622ed64bacb3646355013ac1dfc5ebd30b",
+    "03_candidate_model_comparison.R": "4975e969a0277b5b148b6fbe7011218c5f0478d4f8965dac1225fae2f07725f2",
+    "04_locked_last_sodium_model.R": "ace176374df218f5e25c83d6b99746c56f206177bde78dc11fdb82c4aa0c81fb",
+    "05_temporal_and_external_validation.R": "7eabff41189da7add1b751b9f64aa9b0840f8db1092cb96e3fe3db0e1da463ae",
+    "06_threshold_and_DCA.R": "a9a4f3a76ddca702422af075dccaf5ea9e171e8a77e7f428f5280e22d1ea8eac",
+    "07_strict_monitoring_sensitivity.R": "7b45b5211f279d8157594c704ffb9a4a8ce0c932a3554b93ed02afe47f89a6c1",
+    "08_eicu_hospital_cluster_bootstrap.R": "405ba54d86065469efb2b8c87ef41e2e1ebd512d6a0badf4043a37950f2a5908",
+    "09_recalibration.R": "c6f9248eb6e893fcc7b61591b961b9a2de9758b2850ed03cc6aeecb406f8db7a",
+    "10_generate_tables_figures.R": "4d93fcb34d30e996357a65726d97b05ad3a808736dd7d9e8ae5e3f255a7c9ef0",
+    "run_reproducible_analysis_public.R": "9b57e42a5d14f85ca1e2729f96a5591e791ba044af9116c960af4e4586f1ce97",
+    "README_R_reproducibility.md": "490b8acf246ee5e04d3e6c042ca8b17654d102f8e5f558b7990268e85a8bdb53",
+    "01_build_mimiciv_v31_analysis_dataset.sql": "3ec2bf48c09cdf1fc06d1d8bfbd423ea17eba3543e663e3f077a30c49655fe1b",
+    "02_build_eicu_external_validation_dataset.sql": "a82fc15b7fb16dc9379df5e6bc576828115a6af840acb68e72c110fdc5f5ae07",
+    "003_export_reproducibility_inputs.py": "7f2abb88df603feecedaaeb9e7f4c3d755a7cfa662dc280b1b9dcb22a49b5c80",
+    "README_SQL_reproducibility.md": "b8cdd4b84e52b6145dd07da308fed039b845db48ae49eca2551481b32b053012",
+    "Figure1_cohort_flowchart/004_render_from_exports.py": "0ab4fd48048043f582776bc1de4a07488291523df55f45647721fd16cb7adfdd",
+    "Figure1_cohort_flowchart/figure1_cohort_flowchart_config_plos_compact.json": "d5762226636ede7ed231ab85fb7a9cfaa39dcee1826857e3d68d8911c5198d5a",
+    "Figure1_cohort_flowchart/generate_scientific_cohort_flowchart.py": "c04a852d8927b405300e1e6b4eca84a428704d78024754f91816910e40f05d99",
+    "Figure1_cohort_flowchart/README_Figure1_flowchart.md": "f0617f898a485f77aff0151b9b4f04131762dadf52039cbc55a6137e1e276b2a",
+    "sessionInfo.txt": "1358ac786d90cd1bfaecb4286811eaa127cbdfc3916b5611f8f54ca70fd1c819"
+  }
+}

@@ -1,20 +1,26 @@
-﻿# ss-iah-model-code
+# ss-iah-model-code
 
 This repository contains the SQL and R scripts used for the manuscript:
 
-**Prediction of ICU-acquired hypernatremia in adults with septic shock using the last serum sodium value during the first 24 hours of ICU admission: model development, temporal evaluation, and cross-database validation**
+**Last available serum sodium for prediction of ICU-acquired hypernatremia in adults meeting pragmatic septic shock criteria: temporal and cross-database evaluation**
 
-Fixed manuscript release: <https://github.com/doctorwinson/ss-iah-model-code/releases/tag/v2026-07-16-plos-v11>
+This September 2026 revision supersedes the historical July analysis. Use the exact commit cited in the manuscript, not the July release. `PUBLIC_CODE_SHA256.json` records the reproducibility files in this revision.
 
-The final locked model is a one-variable logistic regression model using the last laboratory serum sodium value measured during the first 24 hours after ICU admission. Candidate models were fitted in the MIMIC-IV training cohort and selected in the MIMIC-IV temporal model-selection cohort. After model selection, the last-sodium model was refitted in the combined training and temporal model-selection cohorts. The MIMIC-IV out-of-time cohort and eICU-CRD were not used for model selection, coefficient estimation, threshold selection, or model updating.
+The primary model is a one-variable logistic regression using the last eligible sodium result at the 24-hour landmark. Coefficients are fitted in combined training and temporal-selection data and evaluated without further fitting in later MIMIC and eICU data. These evaluation datasets were examined during earlier manuscript iterations; the current rerun must not be described as a prospectively untouched test. The revised extraction requires infection evidence by the landmark, lab-result availability, positive vasopressor exposure, and outcome sampling before ICU discharge.
 
 Centered model formula:
 
 ```text
-logit(p) = -2.9678 + 0.5342 * (sodium_last_24h - 140)
+logit(p) = -3.2017 + 0.5909 * (sodium_last_24h - 140)
 ```
 
-where `sodium_last_24h` is measured in mmol/L and denotes the last laboratory serum sodium value within the first 24 hours after ICU admission.
+where `sodium_last_24h` is measured in mmol/L and denotes the last sample by collection time among first-day blood sodium results recorded as available by 24 hours. The manuscript reports a retrospective cohort with follow-up testing, not a universally eligible real-time ICU population.
+
+The formula above corresponds to the 2026-09-26 audited extraction. Full-precision coefficients are written to `supp_table13_primary_last_sodium_coefficients.csv`. The probability scale underestimates external risk and is not ready for direct clinical use. AUPRC is computed as non-interpolated average precision over distinct risk thresholds; tied predictions enter together. ROC direction is fixed. Lasso imputation is fitted inside each cross-validation fold.
+
+To export all six required cohort, flow, and monitoring files, use `SQL/003_export_reproducibility_inputs.py` (or the same file at the repository root in a flattened release). Credentials use libpq environment variables or a password file. Use a new `--schema` for audit rebuilds. The previous SQL scripts did not provide the flow and monitoring exports required for complete reproduction.
+
+`SSIAH_OUTPUT_DIR` can direct R outputs to an isolated run folder. Figure 1 is generated with `Figure1_cohort_flowchart/004_render_from_exports.py`, which reads current exported counts and invokes the bundled fixed-coordinate renderer. The R script generates statistical Figures 2-5 and displays its tables and statistical plots in RStudio.
 
 ## Repository contents
 
@@ -56,17 +62,19 @@ Both SQL scripts write derived objects into a working schema named `bdmcc`.
 
 ## Run order
 
-Run the SQL scripts first:
+For a complete rebuild, install Python with psycopg2 and use the export helper. Authenticate through libpq environment variables or a local password file; do not put passwords in scripts or Git. Run these commands from the repository root, specifying your local database names:
 
-```sql
-\i 01_build_mimiciv_v31_analysis_dataset.sql
-\i 02_build_eicu_external_validation_dataset.sql
+```bash
+python 003_export_reproducibility_inputs.py --source mimic --database mimic4_v31 --schema ssiah_reproduction --rebuild --output-dir 03_private_data_not_for_upload
+python 003_export_reproducibility_inputs.py --source eicu --database eicu --schema ssiah_reproduction --rebuild --output-dir 03_private_data_not_for_upload
 ```
+
+The local archive keeps the helper under `SQL/`; the public repository places it beside both SQL files. The examples write derived tables to a new schema in each database. Reusing that schema replaces named derived objects; source tables are not modified. MIMIC requires the official `mimiciv_derived` concepts in addition to hospital and ICU tables; eICU tables must be in `eicu_icu`. These are prerequisites, not datasets downloaded by the scripts.
 
 The final derived modeling tables are:
 
-- `bdmcc.mimic_final_model_dataset`
-- `bdmcc.eicu_final_model_dataset`
+- `<selected_schema>.mimic_final_model_dataset`
+- `<selected_schema>.eicu_final_model_dataset`
 
 The final tables include the last first-day sodium value (`sodium_last_24h`), the number of first-day sodium measurements (`sodium_n_24h`), the timing of the last first-day sodium measurement, and the first outcome-defining sodium time. These columns are required for reproducing the current manuscript results and prediction-interval sensitivity analyses.
 
@@ -80,9 +88,15 @@ The R script also expects the cohort-flow count files:
 - `mimiciv_cohort_flow_counts.csv`
 - `eicu_cohort_flow_counts.csv`
 
-The submitted Figure 1 cohort flowchart can be regenerated from the aggregate
-counts in `Figure1_cohort_flowchart/` after the cohort-flow counts have been
-verified.
+Full reproduction also uses `mimiciv_followup_sodium_monitoring_derived.csv` and `eicu_followup_sodium_monitoring_derived.csv`. The helper exports all six CSV files plus source hash manifests. Omitting the monitoring files skips those sensitivity analyses and is not full manuscript reproduction.
+
+Generate Figure 1 from the new exports rather than the historical template counts:
+
+```bash
+python Figure1_cohort_flowchart/004_render_from_exports.py --data-dir 03_private_data_not_for_upload --output-dir flowchart_output
+```
+
+The wrapper prefers the global Scientific Cohort Flowchart renderer when installed and otherwise uses the bundled copy. Python dependencies are matplotlib, Pillow, and python-pptx. It does not implement replacement geometry.
 
 No patient-level derived CSV files are included in this repository.
 
@@ -105,6 +119,7 @@ Alternatively, set the environment variable `SSIAH_DATA_DIR` to the folder conta
 Then run:
 
 ```r
+install.packages(c("readr", "dplyr", "tidyr", "ggplot2", "pROC", "glmnet", "svglite", "ragg", "scales", "rstudioapi"))
 source("run_reproducible_analysis_public.R")
 ```
 
@@ -137,14 +152,25 @@ Main output mapping:
 
 - `04_submission_tables/table1_baseline_characteristics.csv` -> manuscript Table 1.
 - `04_submission_tables/table2_final_model_performance.csv` -> manuscript Table 2.
-- `05_submission_figures/TIFF/figure1_cohort_flowchart.tiff` -> manuscript Fig 1.
+- `Figure1_cohort_flowchart/004_render_from_exports.py` outputs -> manuscript Fig 1.
 - `05_submission_figures/TIFF/figure2_roc_validation.tiff` -> manuscript Fig 2.
 - `05_submission_figures/TIFF/figure3_calibration_validation.tiff` -> manuscript Fig 3.
 - `05_submission_figures/TIFF/figure4_dca_validation.tiff` -> manuscript Fig 4.
 - `05_submission_figures/TIFF/figure5_predicted_risk_curve.tiff` -> manuscript Fig 5.
-- `06_supplementary_materials/*.csv` -> S1 Table workbook source sheets.
+- `06_supplementary_materials/*.csv` -> S1 Data aggregate CSV archive.
+- `supp_table22_fixed_sodium_thresholds.csv` -> fixed last-sodium cutoffs, complete confusion matrices, and monitoring workload.
+- `supp_table23_probability_to_sodium_thresholds.csv` -> exact mapping of existing probability thresholds to sodium cutoffs.
+- `supp_table24_raw_sodium_ranking_equivalence.csv` -> verification that raw sodium and its positive-coefficient logistic transform have identical AUROC and average precision.
 
-The reproducibility script includes 500-sample bootstrap confidence intervals for AUPRC and Brier score, 500-sample eICU hospital-cluster bootstrap intervals, strict 72-hour sodium-monitoring sensitivity analyses, 6-hour minimum prediction-interval analyses, restricted cubic spline linearity checks, eICU one-encounter-per-patient sensitivity analysis, and eICU recalibration sensitivity analyses.
+The reproducibility script includes 500-sample bootstrap confidence intervals for average precision and Brier score, 500-sample eICU hospital-cluster bootstrap intervals, strict 72-hour sodium-monitoring sensitivity analyses, exploratory early-case removal, natural cubic spline linearity checks, eICU one-encounter-per-patient sensitivity analysis, and same-sample recalibration. Early-case removal conditions on future outcomes and is not a validated minimum lead-time analysis.
+
+## Interpretation of the threshold extension
+
+The primary cohort definition, model specification, and coefficients are unchanged by the threshold extension and manuscript language revision. Fixed sodium cutoffs from 140 through 145 mmol/L are post hoc descriptive scenarios, not outcome-optimized or validated treatment thresholds. The script prints the three additional tables and opens them in RStudio when interactive.
+
+With a positive sodium coefficient, logistic prediction is a strictly increasing transformation of last sodium. It adds no rank discrimination over the raw value. Original probability cutoffs convert to sodium using `(qlogis(t) - intercept) / slope`; use full precision rather than rounded values. The conversion does not correct underprediction after transport.
+
+Eligibility means no first-day sodium >145 mmol/L, not normal sodium. Predictor collection and recorded availability must both be by 24 hours, while baseline exclusion also considers late-reported first-day specimens. Final eligibility additionally depends on post-landmark testing and is therefore retrospective. No follow-up measurement causes exclusion, not a negative outcome. The outcome window stops at recorded ICU departure or 72 hours; no separate death-time process or competing-risk model is implemented. Later MIMIC and eICU data were previously examined and are not untouched independent tests. Internal cohort identifiers retain their historical names for file compatibility; display labels use temporal and cross-database evaluation.
 
 ## Software
 
@@ -160,4 +186,10 @@ The analyses were performed in PostgreSQL and R. The recorded R environment is p
 
 ## Data sharing statement
 
-The SQL and R scripts used for cohort construction, feature extraction, candidate-model comparison, last-sodium model fitting, temporal and external validation, sensitivity analyses, tables, and figures are publicly available in this repository. A fixed release corresponding to the submitted manuscript is available at <https://github.com/doctorwinson/ss-iah-model-code/releases/tag/v2026-07-16-plos-v11>. Because MIMIC-IV and eICU-CRD are controlled-access databases, patient-level derived datasets cannot be shared publicly. Credentialed users may reproduce the analysis after completing the required data use agreements.
+Patient-level derived datasets cannot be shared publicly. Credentialed users can reproduce the analysis after completing the source database training and data use agreements. Aggregate supplementary tables accompany the manuscript. The July release reproduces earlier results and must not be used for the September revision.
+
+## Reproduction checks
+
+Run `Rscript 005_test_analysis_functions.R run_reproducible_analysis_public.R` for metric and threshold regression tests. Expected final counts are MIMIC 1,900/81 events (training 1,575/52, selection 218/18, later 107/11) and eICU 1,300/145. The combined development fit uses 1,793/70. Expected unrounded coefficients are intercept -85.9304779552947 and last-sodium coefficient 0.5909199426991958. A mismatch should be investigated rather than corrected by changing the cohort counts manually.
+
+Later MIMIC AUROC is 0.838068 and eICU AUROC 0.795656. Original model probabilities underestimate observed risk; neither these results nor same-sample recalibration justify clinical deployment. Fixed sodium cutoffs already express surveillance workload. The regression mapping adds a probability scale whose calibration must be checked locally, not new ranking information.

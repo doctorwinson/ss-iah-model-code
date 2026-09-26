@@ -54,7 +54,7 @@ WITH ranked AS (
         a.admittime,
         a.dischtime,
         p.gender,
-        p.anchor_age AS age,
+        p.anchor_age + EXTRACT(YEAR FROM i.intime)::int - p.anchor_year AS age,
         p.anchor_year,
         p.anchor_year_group,
         ROW_NUMBER() OVER (
@@ -105,9 +105,12 @@ SELECT
 FROM bdmcc.mimic_ss_iah_index_icu c
 JOIN mimiciv_derived.suspicion_of_infection s
   ON c.stay_id = s.stay_id
-WHERE COALESCE(s.suspected_infection, 1) = 1
+WHERE s.suspected_infection = 1
   AND s.suspected_infection_time >= c.intime
-  AND s.suspected_infection_time <  c.intime + INTERVAL '24 hour'
+  AND s.suspected_infection_time <= c.intime + INTERVAL '24 hour'
+  -- Both components of the infection pair must exist by the landmark.
+  AND s.antibiotic_time <= c.intime + INTERVAL '24 hour'
+  AND s.culture_time <= c.intime + INTERVAL '24 hour'
 GROUP BY
     c.subject_id, c.hadm_id, c.stay_id;
 
@@ -201,6 +204,8 @@ JOIN mimiciv_icu.d_items di
   ON ie.itemid = di.itemid
 WHERE ie.starttime <  c.intime + INTERVAL '24 hour'
   AND COALESCE(ie.endtime, ie.starttime) >= c.intime
+  AND COALESCE(ie.statusdescription, '') <> 'Rewritten'
+  AND COALESCE(ie.rate, ie.amount, 0) > 0
   AND (
         LOWER(di.label) LIKE '%norepinephrine%'
      OR LOWER(di.label) LIKE '%levophed%'
@@ -208,7 +213,6 @@ WHERE ie.starttime <  c.intime + INTERVAL '24 hour'
      OR LOWER(di.label) LIKE '%phenylephrine%'
      OR LOWER(di.label) LIKE '%vasopressin%'
      OR LOWER(di.label) LIKE '%dopamine%'
-     OR LOWER(di.label) LIKE '%dobutamine%'
   )
 GROUP BY c.subject_id, c.hadm_id, c.stay_id;
 
@@ -294,15 +298,21 @@ SELECT
              AND LOWER(COALESCE(ie.amountuom,'')) = 'ml'
              AND COALESCE(ie.ordercategoryname,'') <> '16-Pre Admission/Non-ICU'
              AND di.category IN ('Fluids/Intake','Blood Products/Colloids')
-            THEN ie.amount
+            THEN ie.amount * CASE
+                WHEN ie.endtime > ie.starttime THEN
+                    EXTRACT(EPOCH FROM (LEAST(ie.endtime, c.intime + INTERVAL '24 hour')
+                        - GREATEST(ie.starttime, c.intime)))
+                    / EXTRACT(EPOCH FROM (ie.endtime - ie.starttime))
+                ELSE 1.0 END
             ELSE NULL
         END
     ) AS fluid_input_24h_ml
 FROM bdmcc.mimic_ss_iah_index_icu c
 LEFT JOIN mimiciv_icu.inputevents ie
   ON c.stay_id = ie.stay_id
- AND ie.starttime >= c.intime
  AND ie.starttime <  c.intime + INTERVAL '24 hour'
+ AND COALESCE(ie.endtime, ie.starttime) >= c.intime
+ AND COALESCE(ie.statusdescription, '') <> 'Rewritten'
 LEFT JOIN mimiciv_icu.d_items di
   ON ie.itemid = di.itemid
 GROUP BY
@@ -324,6 +334,9 @@ WITH raw AS (
         c.stay_id,
         le.labevent_id,
         le.charttime,
+        le.storetime,
+        CASE WHEN le.storetime <= c.intime + INTERVAL '24 hour'
+             THEN 1 ELSE 0 END AS available_by_landmark,
         le.valuenum,
         CASE
             WHEN LOWER(dl.label) = 'sodium' THEN 'sodium'
@@ -346,18 +359,20 @@ WITH raw AS (
     JOIN mimiciv_hosp.d_labitems dl
       ON le.itemid = dl.itemid
     WHERE le.charttime >= c.intime
-      AND le.charttime <  c.intime + INTERVAL '24 hour'
+      AND le.charttime <= c.intime + INTERVAL '24 hour'
       AND le.valuenum IS NOT NULL
+      AND le.valuenum >= 0
+      AND LOWER(dl.fluid) = 'blood'
 )
 SELECT
     *,
     ROW_NUMBER() OVER (
         PARTITION BY stay_id, analyte
-        ORDER BY charttime, labevent_id
+        ORDER BY available_by_landmark DESC, charttime, labevent_id
     ) AS rn_first,
     ROW_NUMBER() OVER (
         PARTITION BY stay_id, analyte
-        ORDER BY charttime DESC, labevent_id DESC
+        ORDER BY available_by_landmark DESC, charttime DESC, labevent_id DESC
     ) AS rn_last
 FROM raw
 WHERE analyte IS NOT NULL;
@@ -391,6 +406,7 @@ SELECT
 
     COUNT(*) FILTER (WHERE analyte = 'sodium') AS sodium_n_24h
 FROM bdmcc.mimic_ss_iah_lab24_long
+WHERE available_by_landmark = 1
 GROUP BY stay_id;
 
 ALTER TABLE bdmcc.mimic_ss_iah_labs_24h
@@ -447,7 +463,11 @@ SELECT
     CASE WHEN COALESCE(lb.lactate_max_24h, lb.lactate_first_24h) > 2.0 THEN 1 ELSE 0 END AS lactate_gt2_flag,
 
     lb.sodium_first_24h AS baseline_sodium,
-    CASE WHEN lb.sodium_max_24h > 145 THEN 1 ELSE 0 END AS baseline_hypernatremia_24h_flag,
+    -- Baseline exclusion uses all samples collected by 24 h, even late reports.
+    CASE WHEN EXISTS (
+        SELECT 1 FROM bdmcc.mimic_ss_iah_lab24_long bl
+        WHERE bl.stay_id = c.stay_id AND bl.analyte = 'sodium' AND bl.valuenum > 145
+    ) THEN 1 ELSE 0 END AS baseline_hypernatremia_24h_flag,
 
     CASE
         WHEN COALESCE(s.suspected_infection_flag,0) = 1
@@ -485,6 +505,8 @@ WITH sodium_followup AS (
     JOIN mimiciv_hosp.d_labitems dl
       ON le.itemid = dl.itemid
     WHERE LOWER(dl.label) = 'sodium'
+      AND LOWER(dl.fluid) = 'blood'
+      AND le.valuenum > 0
       AND le.valuenum IS NOT NULL
       AND le.charttime >  c.intime + INTERVAL '24 hour'
       AND le.charttime <= c.intime + INTERVAL '72 hour'
